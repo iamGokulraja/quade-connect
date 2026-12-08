@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Bell, X } from "lucide-react";
+import { Bell, Check, CheckCheck, X } from "lucide-react";
 
 import { supabase } from "../lib/supabaseClient";
 import { fmtDate, todayStr } from "../lib/utils";
 import { useLeaveRequests } from "../hooks/leave";
 import { useProjectRooms } from "../hooks/projectChat";
 import { ROLE_BASE } from "../lib/constants";
+import toast from "../lib/toast";
 
 // Notification centre in the sidebar. Leave, Spotlight, Work, Chat, and QC events come from Supabase.
 export default function NotificationBell({ me }) {
@@ -65,6 +66,19 @@ export default function NotificationBell({ me }) {
       return data || [];
     },
   });
+  const notificationIds = [...new Set([...items, ...spItems, ...workItems, ...chatItems, ...qcItems].map((item) => item.id).filter(Boolean))];
+  const { data: ackRows = [] } = useQuery({
+    queryKey: ["notification-acknowledgements", me.id, notificationIds],
+    enabled: !!me.id && notificationIds.length > 0,
+    refetchInterval: 60000,
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("notification_acknowledgements")
+        .select("source_table,notification_id,acknowledged_at").eq("user_id", me.id).in("notification_id", notificationIds);
+      if (error) throw error;
+      return data || [];
+    },
+  });
   const reqs = useLeaveRequests().data || [];
 
   if (isError && spError && workError && chatError && qcError) return null;
@@ -81,6 +95,7 @@ export default function NotificationBell({ me }) {
     ...(qcError ? [] : qcItems.map((n) => ({ ...n, src: "qc_notifications", key: "qc-notifications" }))),
   ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const unread = all.filter((n) => !n.is_read).length;
+  const acknowledgementByKey = new Map(ackRows.map((row) => [`${row.source_table}:${row.notification_id}`, row]));
   const base = ROLE_BASE[me.role];
   const linkFor = (n) => {
     if (n.type === "client_project_submission") return me.role === "admin" ? `${base}/projects` : null;
@@ -114,6 +129,21 @@ export default function NotificationBell({ me }) {
     }
   };
 
+  const acknowledge = async (event, notification) => {
+    event.stopPropagation();
+    try {
+      const { error } = await supabase.rpc("notification_acknowledge", {
+        p_source: notification.src,
+        p_notification_id: notification.id,
+      });
+      if (error) throw error;
+      await client.invalidateQueries({ queryKey: ["notification-acknowledgements", me.id] });
+      toast.success("Notification acknowledged.");
+    } catch (error) {
+      toast.error(error.message || "Could not acknowledge this notification.");
+    }
+  };
+
   return (
     <div className="relative">
       <button onClick={() => setOpen(!open)} aria-label="Notifications" aria-expanded={open}
@@ -134,16 +164,25 @@ export default function NotificationBell({ me }) {
           {pending > 0 && <p className="border-b border-slate-700/60 p-3 text-xs text-amber-300">{pending} leave request(s) need your approval.</p>}
           {upcoming.map((r) => <p key={r.id} className="border-b border-slate-700/60 p-3 text-xs text-emerald-300">Your approved leave starts {fmtDate(r.start_date)}.</p>)}
           {all.length === 0 && pending === 0 && upcoming.length === 0 && <p className="p-4 text-xs text-slate-500">No notifications.</p>}
-          {all.map((n) => (
-            <button key={n.src + n.id} onClick={() => { read([n]); const to = linkFor(n); if (to) { setOpen(false); navigate(to); } }}
-              className={`block w-full border-b border-slate-700/60 p-3 text-left text-xs ${n.src === "work_notifications" && n.is_urgent && !n.is_read ? "border-l-4 border-l-red-500 " : ""}${n.src === "qc_notifications" && !n.is_read ? "border-l-4 border-l-blue-500 " : ""}${n.is_read ? "text-slate-500" : "text-slate-200"}`}>
-              {n.src === "chat_notifications" && <strong className={`mb-0.5 block ${n.is_read ? "" : "text-blue-300"}`}>{n.title}</strong>}
-              {n.src === "qc_notifications" && <strong className={`mb-0.5 block ${n.is_read ? "" : "text-emerald-300"}`}>{n.title}</strong>}
-              {n.src === "work_notifications" && <strong className={`mb-0.5 block ${n.is_read ? "" : "text-red-400"}`}>{n.title}{n.due_date ? ` · due ${fmtDate(n.due_date)}` : ""}</strong>}
-              {n.message}
-              <span className="mt-1 block text-[10px] text-slate-500">{new Date(n.created_at).toLocaleString("en-IN")}</span>
-            </button>
-          ))}
+          {all.map((n) => {
+            const acknowledgement = acknowledgementByKey.get(`${n.src}:${n.id}`);
+            const isAcknowledged = !!acknowledgement;
+            const to = linkFor(n);
+            return <div key={n.src + n.id} className={`border-b border-slate-700/60 p-3 ${n.src === "work_notifications" && n.is_urgent && !n.is_read ? "border-l-4 border-l-red-500 " : ""}${n.src === "qc_notifications" && !n.is_read ? "border-l-4 border-l-blue-500 " : ""}`}>
+              <button type="button" onClick={() => { read([n]); if (to) { setOpen(false); navigate(to); } }} aria-label={`${n.title || "Notification"}${to ? ", open details" : ""}`} className={`block w-full text-left text-xs ${n.is_read ? "text-slate-500" : "text-slate-200"}`}>
+                {(n.title || n.src === "work_notifications") && <strong className={`mb-0.5 block ${n.is_read ? "text-slate-400" : n.src === "qc_notifications" ? "text-emerald-300" : n.src === "chat_notifications" ? "text-blue-300" : "text-red-400"}`}>{n.title}{n.src === "work_notifications" && n.due_date ? ` · due ${fmtDate(n.due_date)}` : ""}</strong>}
+                <span className="block">{n.message}</span>
+                <span className="mt-1 block text-[10px] text-slate-500">{new Date(n.created_at).toLocaleString("en-IN")}</span>
+              </button>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5" aria-label="Notification status">
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] ${n.is_read ? "bg-slate-700/70 text-slate-400" : "bg-blue-500/10 text-blue-200"}`}>{n.is_read ? "Read" : "Unread"}</span>
+                  {isAcknowledged && <span title={`Acknowledged ${new Date(acknowledgement.acknowledged_at).toLocaleString("en-IN")}`} className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200"><CheckCheck size={11} /> Acknowledged</span>}
+                </div>
+                {!isAcknowledged && <button type="button" onClick={(event) => acknowledge(event, n)} aria-label="Acknowledge notification" className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/10"><Check size={12} /> Acknowledge</button>}
+              </div>
+            </div>;
+          })}
         </div>
       )}
     </div>

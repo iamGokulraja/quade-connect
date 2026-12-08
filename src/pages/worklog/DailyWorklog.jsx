@@ -4,34 +4,36 @@ import { ClipboardList, Users } from "lucide-react";
 import PulsePanel from "../../components/worklog/PulsePanel";
 import TeamSubmissions from "../../components/worklog/TeamSubmissions";
 import WorklogSheet from "../../components/worklog/WorklogSheet";
+import ProjectManagerWorklog from "../../components/worklog/ProjectManagerWorklog";
 import { istDate, useMyPlan } from "../../hooks/worklog";
 import { useMe } from "../../hooks/queries";
 import { Loading, Page, inputCls } from "../../components/ui";
 
-// Employee: plan + pulse -> Team Lead.  Team Lead: own plan + pulse -> Project Manager, plus the team's submissions.
-// Project Manager: reviews the Team Leads' submissions only.
+// Employees and Team Leads retain the existing plan + pulse workflow. Project
+// Managers can record actual work and review their Team Leads' submissions.
 export default function DailyWorklog() {
   const { data: me } = useMe();
   const today = istDate();
   const [picked, setTab] = useState(null);
   const [day, setDay] = useState(today);
   if (!me) return <Loading />;
-  const canWrite = me.role !== "project_manager";
-  const tab = !canWrite ? "team" : picked || "mine";
-  const isManager = me.role !== "employee";
+  const isProjectManager = me.role === "project_manager";
+  const canWrite = !["admin", "hr"].includes(me.role);
+  const tab = isProjectManager ? picked || "mine" : canWrite ? picked || "mine" : "team";
+  const isManager = ["team_lead", "project_manager"].includes(me.role);
   const teamLabel = me.role === "project_manager" ? "Team Lead Worklogs & Pulses" : "My Team's Worklogs & Pulses";
   const tabCls = (on) => `inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold ${on ? "bg-blue-600 text-white" : "bg-[#17243D] text-slate-300 hover:bg-slate-700"}`;
 
   return (
-    <Page eyebrow={new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })} title="Daily Worklog" subtitle={canWrite ? "Plan your day (8:30 AM – 5:30 PM), then send a 10-second pulse at the end. Only your direct manager can see it." : "Morning plans and 10-second pulses from your reporting Team Leads."}
+    <Page eyebrow={new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })} title="Daily Worklog" subtitle={isProjectManager ? "Record your project work, actual hours and blockers, or review your Team Leads’ submitted plans." : canWrite ? "Plan your day (8:30 AM – 5:30 PM), then send a 10-second pulse at the end. Only your direct manager can see it." : "Morning plans and 10-second pulses from your reporting Team Leads."}
       actions={isManager && <input type="date" aria-label="Date" className={`${inputCls} !w-auto`} value={day} max={istDate(1)} onChange={(e) => setDay(e.target.value || today)} />}>
-      {canWrite && isManager && (
+      {isManager && (
         <div className="mb-5 flex flex-wrap gap-2">
-          <button className={tabCls(tab === "mine")} onClick={() => setTab("mine")}><ClipboardList size={15} /> My Worklog</button>
+          {canWrite && <button className={tabCls(tab === "mine")} onClick={() => setTab("mine")}><ClipboardList size={15} /> My Worklog</button>}
           <button className={tabCls(tab === "team")} onClick={() => setTab("team")}><Users size={15} /> {teamLabel}</button>
         </div>
       )}
-      {tab === "team" && isManager ? <TeamSubmissions me={me} date={day} /> : canWrite ? <Mine me={me} /> : null}
+      {isProjectManager && tab === "mine" ? <ProjectManagerWorklog me={me} /> : tab === "team" && isManager ? <TeamSubmissions me={me} date={day} /> : canWrite && !isProjectManager ? <Mine me={me} /> : null}
     </Page>
   );
 }

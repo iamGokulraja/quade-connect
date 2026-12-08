@@ -74,7 +74,7 @@ export const NAV = {
     { title: "Work", items: [
       item("Overview Dashboard", "/project-manager", LayoutDashboard, { end: true }),
       item("Projects & Tasks", "/project-manager/projects", FolderKanban),
-      item("Team Lead Worklogs", "/project-manager/worklog", ClipboardList),
+      item("Daily Worklog", "/project-manager/worklog", ClipboardList),
       item("Documents", "/project-manager/documents", FileText),
     ] },
     { title: "Me", items: [
