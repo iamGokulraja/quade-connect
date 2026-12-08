@@ -22,7 +22,8 @@ def _load_dotenv() -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ[k.strip()] = v.strip().strip('"').strip("'")
+        # Vercel (and other hosts) must take precedence over a local dotenv file.
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 _load_dotenv()
@@ -35,13 +36,20 @@ def _list(name: str, default: str = "") -> list[str]:
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 # Publishable / anon key. Never the service-role key: user requests must stay under RLS.
 SUPABASE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
-ALLOWED_ORIGINS = _list("ALLOWED_ORIGINS", "http://localhost:5173")
+_local_origins = "" if os.getenv("VERCEL") == "1" else "http://localhost:5173"
+ALLOWED_ORIGINS = list(dict.fromkeys(_list("ALLOWED_ORIGINS", _local_origins) + _list("FRONTEND_URL")))
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
 MAX_BODY_BYTES = int(os.getenv("MAX_BODY_MB", "10")) * 1024 * 1024
 QUOTE_TIMEZONE = os.getenv("QUOTE_TIMEZONE", "Asia/Kolkata")
+AI_PROVIDER = os.getenv("AI_PROVIDER", "groq").strip().lower()
 AI_API_KEY = os.getenv("AI_API_KEY", "")
-AI_API_URL = os.getenv("AI_API_URL", "https://api.openai.com/v1/chat/completions")
-AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+_AI_PROVIDERS = {
+    "groq": ("https://api.groq.com/openai/v1/chat/completions", "openai/gpt-oss-20b"),
+    "openai": ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+}
+_provider_defaults = _AI_PROVIDERS.get(AI_PROVIDER, ("", ""))
+AI_API_URL = os.getenv("AI_API_URL", _provider_defaults[0]).strip()
+AI_MODEL = os.getenv("AI_MODEL", _provider_defaults[1]).strip()
 AI_TIMEOUT = float(os.getenv("AI_TIMEOUT_SECONDS", "45"))
 
 

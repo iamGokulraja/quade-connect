@@ -6,7 +6,9 @@ import zipfile
 from datetime import date
 from pathlib import PurePath
 
-MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+# Vercel's default function request-body limit is 4.5 MB; leave room for
+# multipart/form-data framing so uploads work without a plan upgrade.
+MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 60_000
 MAX_DOCUMENTS_PER_MESSAGE = 3
 MAX_HISTORY_MESSAGES = 12
@@ -31,7 +33,7 @@ def extract_document(filename: str, content: bytes) -> tuple[str, str]:
     if not content:
         raise ValueError("The selected file is empty.")
     if len(content) > MAX_DOCUMENT_BYTES:
-        raise ValueError("Each document must be 10 MB or smaller.")
+        raise ValueError("Each document must be 4 MB or smaller.")
     if ext in {".docx", ".xlsx", ".xlsm"}:
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:

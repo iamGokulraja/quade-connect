@@ -60,8 +60,8 @@ class AssistantHelpersTest(unittest.TestCase):
     def test_rejects_empty_or_oversized_files(self):
         with self.assertRaisesRegex(ValueError, "empty"):
             extract_document("notes.csv", b"")
-        with self.assertRaisesRegex(ValueError, "10 MB"):
-            extract_document("notes.csv", b"x" * (10 * 1024 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "4 MB"):
+            extract_document("notes.csv", b"x" * (4 * 1024 * 1024 + 1))
 
 
 if __name__ == "__main__":

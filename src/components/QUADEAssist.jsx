@@ -4,7 +4,7 @@ import { Bot, Check, ChevronDown, Clock3, Copy, FileText, Languages, LoaderCircl
 
 import { ROLE_LABEL } from "../lib/constants";
 import { supabase } from "../lib/supabaseClient";
-import { askQuadeAssist, uploadQuadeAssistDocument } from "../lib/assistantApi";
+import { streamQuadeAssist, uploadQuadeAssistDocument } from "../lib/assistantApi";
 import toast from "../lib/toast";
 import MarkdownMessage from "./assistant/MarkdownMessage";
 
@@ -61,6 +61,7 @@ export default function QUADEAssist({ me }) {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [error, setError] = useState("");
   const [pendingTurn, setPendingTurn] = useState(null);
+  const [streamedAnswer, setStreamedAnswer] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [showDocuments, setShowDocuments] = useState(false);
   const [selectedDocsByConversation, setSelectedDocsByConversation] = useState({});
@@ -130,7 +131,7 @@ export default function QUADEAssist({ me }) {
     const question = rawQuestion.trim();
     if (!question || busy || !me?.id) return;
     let conversationId = options.conversationId || activeId;
-    setBusy(true); setError(""); setDraft(""); setShowHistory(false); setShowDocuments(false);
+    setBusy(true); setError(""); setDraft(""); setShowHistory(false); setShowDocuments(false); setStreamedAnswer("");
     setPendingTurn({ question: options.persistUser === false ? null : question });
     try {
       if (!conversationId) {
@@ -144,12 +145,12 @@ export default function QUADEAssist({ me }) {
       if (options.persistUser !== false) await saveMessage(conversationId, me.id, "user", question);
 
       const history = options.history || recentCompleteTurns(messages);
-      const response = await askQuadeAssist({
+      const response = await streamQuadeAssist({
         message: question,
         history: recentCompleteTurns(history),
         document_ids: selectedDocsByConversation[conversationId] || [],
         language,
-      });
+      }, (delta) => setStreamedAnswer((current) => current + delta));
       const content = response.content;
       if (options.replaceMessageId) {
         const { error: updateError } = await supabase.from("assistant_messages").update({ content }).eq("id", options.replaceMessageId).eq("user_id", me.id);
@@ -161,7 +162,7 @@ export default function QUADEAssist({ me }) {
     } catch (err) {
       setError(err.message || "QUADE Assist could not complete that request.");
     } finally {
-      setBusy(false); setPendingTurn(null);
+      setBusy(false); setPendingTurn(null); setStreamedAnswer("");
       if (conversationId) {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["assistant-messages", me.id, conversationId] }),
@@ -269,7 +270,7 @@ export default function QUADEAssist({ me }) {
                 ) : messages.map((message, index) => <ChatMessage key={message.id} message={message} isLastAssistant={message.role === "assistant" && index === messages.length - 1} copied={copiedId === message.id} onCopy={() => copyResponse(message)} onRegenerate={regenerate} />)}
 
                 {pendingTurn?.question && <div className="flex justify-end"><div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 py-3 text-sm text-white">{pendingTurn.question}</div></div>}
-                {pendingTurn && <div className="flex items-start gap-2.5"><span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/15 text-blue-300"><Bot size={15} /></span><div className="flex items-center gap-1 rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-4 py-3" aria-label="QUADE Assist is thinking"><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.2s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.1s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300"/></div></div>}
+                {pendingTurn && <div className="flex items-start gap-2.5"><span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/15 text-blue-300"><Bot size={15} /></span>{streamedAnswer ? <div className="max-w-[90%] rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-3.5 py-3 text-sm text-slate-100"><MarkdownMessage content={streamedAnswer}/><span className="ml-1 inline-block h-3 w-1 animate-pulse bg-sky-300 align-middle" aria-label="Response is streaming"/></div> : <div className="flex items-center gap-1 rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-4 py-3" aria-label="QUADE Assist is thinking"><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.2s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.1s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300"/></div>}</div>}
                 {error && <p role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-200">{error}</p>}
               </div>
               {selectedDocs.length > 0 && <div className="flex flex-wrap gap-1.5 border-t border-slate-800 px-3 py-2">{selectedDocs.map((id) => { const doc = documentsQ.data?.find((item) => item.id === id); return doc && <span key={id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-100"><FileText size={11}/><span className="max-w-40 truncate">{doc.filename}</span><button type="button" aria-label={`Remove ${doc.filename} from this chat`} onClick={() => toggleDocument(id)}><X size={12}/></button></span>; })}</div>}

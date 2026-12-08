@@ -13,7 +13,7 @@ from typing import Literal
 from uuid import UUID
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import config
@@ -105,7 +105,14 @@ async def _shutdown() -> None:
 @app.get("/api/health")
 async def health():
     miss = config.missing()
-    return JSONResponse({"ok": not miss, "missing_env": miss}, status_code=200 if not miss else 503)
+    return JSONResponse({
+        "ok": not miss,
+        "missing_env": miss,
+        "assistant": {
+            "configured": bool(config.AI_API_KEY and config.AI_API_URL and config.AI_MODEL),
+            "provider": config.AI_PROVIDER,
+        },
+    }, status_code=200 if not miss else 503)
 
 
 def _quote_date() -> date:
@@ -445,12 +452,29 @@ class AssistantChatRequest(BaseModel):
     history: list[AssistantHistoryMessage] = Field(default_factory=list, max_length=12)
     document_ids: list[UUID] = Field(default_factory=list, max_length=MAX_DOCUMENTS_PER_MESSAGE)
     language: Literal["en", "ta"] = "en"
+    stream: bool = True
+
+
+def _raise_assistant_provider_error(status_code: int) -> None:
+    if status_code in {401, 403}:
+        raise HTTPException(status_code=503, detail="QUADE Assist could not authenticate with the AI provider. Check the server-side AI_API_KEY.")
+    if status_code == 429:
+        raise HTTPException(status_code=429, detail="QUADE Assist is busy right now because the AI provider rate limit was reached. Please try again shortly.")
+    if status_code >= 500:
+        raise HTTPException(status_code=503, detail="The AI provider is temporarily unavailable. Please try again shortly.")
+    raise HTTPException(status_code=503, detail="QUADE Assist could not get a response from its AI provider. Check the backend AI settings.")
+
+
+def _assistant_sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 
 @app.post("/api/assistant/chat")
 async def assistant_chat(body: AssistantChatRequest, request: Request):
     if not config.AI_API_KEY:
         raise HTTPException(status_code=503, detail="QUADE Assist AI is not configured. Add AI_API_KEY to the FastAPI backend environment.")
+    if not config.AI_API_URL or not config.AI_MODEL:
+        raise HTTPException(status_code=503, detail="QUADE Assist AI provider settings are incomplete. Configure AI_PROVIDER, AI_API_URL, and AI_MODEL in the FastAPI environment.")
     token = bearer(request.headers.get("authorization"))
     if not token:
         raise HTTPException(status_code=401, detail="Sign in to use QUADE Assist.")
@@ -473,11 +497,69 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
     messages.extend(clean_history([{"role": item.role, "content": item.content} for item in body.history]))
     messages.append({"role": "user", "content": body.message.strip()})
     assert _client is not None
+    provider_payload = {
+        "model": config.AI_MODEL,
+        "messages": messages,
+        "temperature": 0.25,
+        "max_completion_tokens": 1200,
+        "stream": body.stream,
+    }
+    provider_headers = {"Authorization": f"Bearer {config.AI_API_KEY}", "Content-Type": "application/json"}
+    if body.stream:
+        try:
+            provider_request = _client.build_request(
+                "POST", config.AI_API_URL, headers=provider_headers, json=provider_payload, timeout=config.AI_TIMEOUT,
+            )
+            response = await _client.send(provider_request, stream=True)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="QUADE Assist took too long to respond. Please try again.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail="QUADE Assist could not reach its AI provider.") from exc
+        if response.status_code >= 400:
+            await response.aclose()
+            _raise_assistant_provider_error(response.status_code)
+
+        async def stream_answer():
+            emitted = False
+            try:
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    if isinstance(delta, list):
+                        delta = "".join(str(part.get("text", "")) for part in delta if isinstance(part, dict))
+                    if isinstance(delta, str) and delta:
+                        emitted = True
+                        yield _assistant_sse({"delta": delta})
+                if emitted:
+                    yield _assistant_sse({"done": True, "model": config.AI_MODEL})
+                else:
+                    yield _assistant_sse({"error": {"detail": "The AI provider returned an empty response. Please try again."}})
+            except httpx.TimeoutException:
+                yield _assistant_sse({"error": {"detail": "QUADE Assist took too long to respond. Please try again."}})
+            except httpx.HTTPError:
+                yield _assistant_sse({"error": {"detail": "The AI provider connection was interrupted. Please try again."}})
+            finally:
+                await response.aclose()
+
+        return StreamingResponse(
+            stream_answer(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"},
+        )
+
     try:
         response = await _client.post(
             config.AI_API_URL,
-            headers={"Authorization": f"Bearer {config.AI_API_KEY}", "Content-Type": "application/json"},
-            json={"model": config.AI_MODEL, "messages": messages, "temperature": 0.25, "max_tokens": 1200},
+            headers=provider_headers,
+            json={**provider_payload, "stream": False},
             timeout=config.AI_TIMEOUT,
         )
     except httpx.TimeoutException as exc:
@@ -485,8 +567,7 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="QUADE Assist could not reach its AI provider.") from exc
     if response.status_code >= 400:
-        # Provider responses can include request metadata; never pass those details or prompts to the browser.
-        raise HTTPException(status_code=503, detail="QUADE Assist could not get a response from its AI provider. Check the backend AI settings.")
+        _raise_assistant_provider_error(response.status_code)
     try:
         payload = response.json()
         answer = payload["choices"][0]["message"]["content"]
