@@ -7,6 +7,9 @@ policies and RPC permissions are enforced exactly as before. Configuration comes
 import asyncio
 import httpx
 import json
+import logging
+import re
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Literal
@@ -86,6 +89,25 @@ app.add_middleware(
 )
 
 _client: httpx.AsyncClient | None = None
+_assistant_logger = logging.getLogger("quade.assistant")
+
+
+def _safe_request_id(value: str | None) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]", "", value or "")[:120]
+    return cleaned or uuid4().hex
+
+
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    request_id = _safe_request_id(
+        request.headers.get("x-vercel-id")
+        or request.headers.get("x-request-id")
+        or request.headers.get("x-vercel-invocation-id")
+    )
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 @app.on_event("startup")
@@ -111,6 +133,12 @@ async def health():
         "assistant": {
             "configured": bool(config.AI_API_KEY and config.AI_API_URL and config.AI_MODEL),
             "provider": config.AI_PROVIDER,
+            "model": config.AI_MODEL or None,
+            "configuration": {
+                "api_key_present": bool(config.AI_API_KEY),
+                "api_url_present": bool(config.AI_API_URL),
+                "model_present": bool(config.AI_MODEL),
+            },
         },
     }, status_code=200 if not miss else 503)
 
@@ -465,15 +493,48 @@ def _raise_assistant_provider_error(status_code: int) -> None:
     raise HTTPException(status_code=503, detail="QUADE Assist could not get a response from its AI provider. Check the backend AI settings.")
 
 
+def _provider_error_summary(response: httpx.Response) -> tuple[str, str]:
+    """Return provider error code and a safe category, never its free-form text."""
+    try:
+        payload = response.json()
+    except (ValueError, httpx.ResponseNotRead):
+        return "unparseable_error", "Provider returned a non-JSON error response."
+    error = payload.get("error", {}) if isinstance(payload, dict) else {}
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code") or error.get("type") or "provider_error")
+    raw_message = str(error.get("message") or "").lower()
+    # Map provider text to fixed categories. Do not log free-form provider text:
+    # it could reflect a prompt containing private workplace information.
+    code = re.sub(r"[^A-Za-z0-9_.:-]", "_", code)[:80]
+    categories = (
+        (r"invalid.{0,20}(api )?key|unauthorized|authentication", "authentication_rejected"),
+        (r"model.{0,30}(not found|unavailable|does not exist)", "model_unavailable"),
+        (r"rate.?limit|too many requests", "rate_limited"),
+        (r"permission|forbidden|access denied", "access_denied"),
+        (r"timeout|timed out", "provider_timeout"),
+    )
+    category = next((label for pattern, label in categories if re.search(pattern, raw_message)), "provider_error")
+    return code, category
+
+
 def _assistant_sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 
 @app.post("/api/assistant/chat")
 async def assistant_chat(body: AssistantChatRequest, request: Request):
+    request_id = request.state.request_id
+    _assistant_logger.info(
+        "assistant.request_started request_id=%s provider=%s model=%s key_present=%s url_present=%s",
+        request_id, config.AI_PROVIDER, config.AI_MODEL or "unset", bool(config.AI_API_KEY), bool(config.AI_API_URL),
+    )
     if not config.AI_API_KEY:
+        _assistant_logger.error("assistant.configuration_missing request_id=%s setting=AI_API_KEY", request_id)
         raise HTTPException(status_code=503, detail="QUADE Assist AI is not configured. Add AI_API_KEY to the FastAPI backend environment.")
     if not config.AI_API_URL or not config.AI_MODEL:
+        missing_setting = "AI_API_URL" if not config.AI_API_URL else "AI_MODEL"
+        _assistant_logger.error("assistant.configuration_missing request_id=%s setting=%s", request_id, missing_setting)
         raise HTTPException(status_code=503, detail="QUADE Assist AI provider settings are incomplete. Configure AI_PROVIDER, AI_API_URL, and AI_MODEL in the FastAPI environment.")
     token = bearer(request.headers.get("authorization"))
     if not token:
@@ -512,10 +573,18 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
             )
             response = await _client.send(provider_request, stream=True)
         except httpx.TimeoutException as exc:
+            _assistant_logger.error("assistant.provider_timeout request_id=%s provider=%s", request_id, config.AI_PROVIDER)
             raise HTTPException(status_code=504, detail="QUADE Assist took too long to respond. Please try again.") from exc
         except httpx.HTTPError as exc:
+            _assistant_logger.error("assistant.provider_connection_failed request_id=%s provider=%s error_type=%s", request_id, config.AI_PROVIDER, type(exc).__name__)
             raise HTTPException(status_code=502, detail="QUADE Assist could not reach its AI provider.") from exc
         if response.status_code >= 400:
+            await response.aread()
+            error_code, error_message = _provider_error_summary(response)
+            _assistant_logger.error(
+                "assistant.provider_rejected request_id=%s provider=%s status=%d error_code=%s error_message=%s",
+                request_id, config.AI_PROVIDER, response.status_code, error_code, error_message,
+            )
             await response.aclose()
             _raise_assistant_provider_error(response.status_code)
 
@@ -530,6 +599,12 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
                         continue
                     try:
                         chunk = json.loads(data)
+                        if isinstance(chunk, dict) and isinstance(chunk.get("error"), dict):
+                            error = chunk["error"]
+                            error_code = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(error.get("code") or error.get("type") or "provider_stream_error"))[:80]
+                            _assistant_logger.error("assistant.provider_stream_rejected request_id=%s provider=%s error_code=%s", request_id, config.AI_PROVIDER, error_code)
+                            yield _assistant_sse({"error": {"detail": "The AI provider returned an error while generating this reply. Please try again shortly."}})
+                            return
                         delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
                     except (ValueError, KeyError, IndexError, TypeError):
                         continue
@@ -543,8 +618,10 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
                 else:
                     yield _assistant_sse({"error": {"detail": "The AI provider returned an empty response. Please try again."}})
             except httpx.TimeoutException:
+                _assistant_logger.error("assistant.stream_timeout request_id=%s provider=%s", request_id, config.AI_PROVIDER)
                 yield _assistant_sse({"error": {"detail": "QUADE Assist took too long to respond. Please try again."}})
             except httpx.HTTPError:
+                _assistant_logger.error("assistant.stream_interrupted request_id=%s provider=%s", request_id, config.AI_PROVIDER)
                 yield _assistant_sse({"error": {"detail": "The AI provider connection was interrupted. Please try again."}})
             finally:
                 await response.aclose()
@@ -563,10 +640,17 @@ async def assistant_chat(body: AssistantChatRequest, request: Request):
             timeout=config.AI_TIMEOUT,
         )
     except httpx.TimeoutException as exc:
+        _assistant_logger.error("assistant.provider_timeout request_id=%s provider=%s", request_id, config.AI_PROVIDER)
         raise HTTPException(status_code=504, detail="QUADE Assist took too long to respond. Please try again.") from exc
     except httpx.HTTPError as exc:
+        _assistant_logger.error("assistant.provider_connection_failed request_id=%s provider=%s error_type=%s", request_id, config.AI_PROVIDER, type(exc).__name__)
         raise HTTPException(status_code=502, detail="QUADE Assist could not reach its AI provider.") from exc
     if response.status_code >= 400:
+        error_code, error_message = _provider_error_summary(response)
+        _assistant_logger.error(
+            "assistant.provider_rejected request_id=%s provider=%s status=%d error_code=%s error_message=%s",
+            request_id, config.AI_PROVIDER, response.status_code, error_code, error_message,
+        )
         _raise_assistant_provider_error(response.status_code)
     try:
         payload = response.json()
