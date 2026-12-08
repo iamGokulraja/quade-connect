@@ -39,6 +39,10 @@ ALLOWED_ORIGINS = _list("ALLOWED_ORIGINS", "http://localhost:5173")
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
 MAX_BODY_BYTES = int(os.getenv("MAX_BODY_MB", "10")) * 1024 * 1024
 QUOTE_TIMEZONE = os.getenv("QUOTE_TIMEZONE", "Asia/Kolkata")
+AI_API_KEY = os.getenv("AI_API_KEY", "")
+AI_API_URL = os.getenv("AI_API_URL", "https://api.openai.com/v1/chat/completions")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+AI_TIMEOUT = float(os.getenv("AI_TIMEOUT_SECONDS", "45"))
 
 
 def missing() -> list[str]:

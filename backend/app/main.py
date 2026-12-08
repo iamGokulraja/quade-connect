@@ -4,15 +4,26 @@ The browser sends its database requests here. The API checks that a signed-in us
 then forwards the request to Supabase (PostgREST) *with that user's JWT*, so Row Level Security
 policies and RPC permissions are enforced exactly as before. Configuration comes from backend/.env.
 """
+import asyncio
 import httpx
+import json
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from fastapi import FastAPI, HTTPException, Request, Response
+from typing import Literal
+from uuid import UUID
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config
+from .assistant import (
+    MAX_DOCUMENTS_PER_MESSAGE,
+    MAX_DOCUMENT_BYTES,
+    build_system_prompt,
+    clean_history,
+    extract_document,
+)
 from .daily_quotes import get_quote_pool, quote_candidates
 from .rules import ALLOWED_METHODS, bearer, path_allowed, response_headers, upstream_headers
 
@@ -116,6 +127,325 @@ async def _daily_db_request(method: str, path: str, token: str, **kwargs) -> htt
                 pass
         raise HTTPException(status_code=503, detail="Could not save or load your daily quote. Check the database migration and try again.")
     return response
+
+
+async def _assistant_db_request(method: str, path: str, token: str, *, params=None, json_body=None, prefer=None) -> httpx.Response:
+    """Call Supabase with the signed-in user's JWT so every query remains under RLS."""
+    assert _client is not None
+    headers = _daily_headers(token)
+    if prefer:
+        headers["prefer"] = prefer
+    try:
+        response = await _client.request(
+            method,
+            f"{config.SUPABASE_URL}/rest/v1/{path}",
+            headers=headers,
+            params=params,
+            json=json_body,
+            timeout=config.REQUEST_TIMEOUT,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="QUADE Assist could not reach the project database.") from exc
+    return response
+
+
+async def _assistant_rows(path: str, token: str, *, params=None, required=False) -> list[dict]:
+    response = await _assistant_db_request("GET", path, token, params=params)
+    if response.status_code >= 400:
+        if required:
+            raise HTTPException(status_code=503, detail="QUADE Assist could not load data allowed for your account.")
+        return []
+    payload = response.json()
+    return payload if isinstance(payload, list) else []
+
+
+async def _assistant_user_id(token: str) -> str:
+    """Verify the Supabase session and active profile without relying on quote-only RPCs."""
+    if config.missing():
+        raise HTTPException(status_code=503, detail="QUADE Assist is not connected to Supabase.")
+    assert _client is not None
+    try:
+        response = await _client.get(
+            f"{config.SUPABASE_URL}/auth/v1/user",
+            headers={"apikey": config.SUPABASE_KEY, "authorization": f"Bearer {token}"},
+            timeout=config.REQUEST_TIMEOUT,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="QUADE Assist could not verify your session.") from exc
+    if response.status_code != 200 or not response.json().get("id"):
+        raise HTTPException(status_code=401, detail="Sign in again to use QUADE Assist.")
+    user_id = str(response.json()["id"])
+    profiles = await _assistant_rows("profiles", token, params={"select": "id,is_active,role,full_name,department,designation", "id": f"eq.{user_id}", "limit": "1"}, required=True)
+    if not profiles or profiles[0].get("is_active") is False:
+        raise HTTPException(status_code=403, detail="QUADE Assist is available only to active accounts.")
+    return user_id
+
+
+async def _assistant_context(token: str, user_id: str) -> tuple[dict, str]:
+    """Fetch a bounded context through PostgREST with the user's JWT/RLS."""
+    profile_rows = await _assistant_rows(
+        "profiles", token,
+        params={"select": "id,full_name,role,department,designation", "id": f"eq.{user_id}", "limit": "1"},
+        required=True,
+    )
+    if not profile_rows:
+        raise HTTPException(status_code=403, detail="Your profile is not available to QUADE Assist.")
+    profile = profile_rows[0]
+    role = str(profile.get("role", "employee")).lower()
+    if role == "client":
+        requests, overview, deliveries = await _assistant_client_context(token)
+        context = {
+            "today": _quote_date().isoformat(),
+            "user": {"name": profile.get("full_name"), "role": role},
+            "client_requests": requests,
+            "project_progress": overview,
+            "released_project_folders": deliveries,
+            "recent_notifications_visible_under_rls": await _assistant_notifications(token, "work_notifications"),
+        }
+        return context, role
+
+    projects, tasks, assignments = await _assistant_staff_context(token, role)
+    project_names = {str(p.get("id")): p.get("name", "Project") for p in projects if p.get("id")}
+    task_counts: dict[str, dict] = {}
+    open_tasks = []
+    today = _quote_date().isoformat()
+    horizon = (date.fromisoformat(today) + timedelta(days=7)).isoformat()
+    for task in tasks:
+        project_id = str(task.get("project_id") or "")
+        if project_id:
+            counts = task_counts.setdefault(project_id, {"total": 0, "completed": 0})
+            counts["total"] += 1
+            if str(task.get("status", "")).lower() == "completed":
+                counts["completed"] += 1
+        status = str(task.get("status", "")).lower()
+        due = task.get("due_date")
+        if status != "completed":
+            if due and due < today:
+                bucket = "overdue"
+            elif due and today <= due <= horizon:
+                bucket = "due_soon"
+            else:
+                bucket = "open"
+            open_tasks.append({
+                "title": task.get("title"),
+                "description": task.get("description"),
+                "status": status,
+                "priority": task.get("priority"),
+                "due_date": due,
+                "project": project_names.get(project_id, "Personal / unlinked task"),
+                "estimated_hours": task.get("estimated_hours"),
+                "actual_hours": task.get("actual_hours"),
+                "deadline_group": bucket,
+            })
+    project_context = []
+    for project in projects:
+        counts = task_counts.get(str(project.get("id")), {"total": 0, "completed": 0})
+        total, completed = counts["total"], counts["completed"]
+        project_context.append({
+            "name": project.get("name"), "status": project.get("status"),
+            "priority": project.get("priority"), "start_date": project.get("start_date"),
+            "due_date": project.get("due_date"), "description": project.get("description"),
+            "task_count": total, "completed_tasks": completed,
+            "completion_percent": round(completed * 100 / total) if total else 0,
+        })
+    context = {
+        "today": today,
+        "user": {"name": profile.get("full_name"), "role": role, "department": profile.get("department"), "designation": profile.get("designation")},
+        "projects_visible_under_rls": project_context[:200],
+        "open_tasks_visible_under_rls": open_tasks[:400],
+        "deadline_totals": {
+            "overdue_tasks": sum(t["deadline_group"] == "overdue" for t in open_tasks),
+            "due_in_next_7_days": sum(t["deadline_group"] == "due_soon" for t in open_tasks),
+            "other_open_tasks": sum(t["deadline_group"] == "open" for t in open_tasks),
+        },
+        "recent_notifications_visible_under_rls": await _assistant_notifications(token, "work_notifications"),
+    }
+    if role in {"admin", "project_manager", "team_lead", "qc"}:
+        qc_rows = await _assistant_rows(
+            "qc_pdfs", token,
+            params={"select": "file_name,project_id,latest_revision_code,latest_status,assigned_qc_id,updated_at", "order": "updated_at.desc", "limit": "300"},
+        )
+        qc_by_status: dict[str, int] = {}
+        project_by_id = {str(item.get("id")): item.get("name", "Project") for item in projects}
+        qc_items = []
+        for row in qc_rows:
+            status = str(row.get("latest_status") or "pending")
+            qc_by_status[status] = qc_by_status.get(status, 0) + 1
+            qc_items.append({"file": row.get("file_name"), "project": project_by_id.get(str(row.get("project_id")), "Project"), "revision": row.get("latest_revision_code"), "status": status, "updated_at": row.get("updated_at")})
+        context["quality_review_work_visible_under_rls"] = {"counts_by_status": qc_by_status, "recent_files": qc_items[:80]}
+    if role == "qc":
+        context["qc_notifications_visible_under_rls"] = await _assistant_notifications(token, "qc_notifications")
+    if role in {"admin", "project_manager", "team_lead", "hr"}:
+        candidates = await _assistant_rows(
+            "profiles", token,
+            params={"select": "id,full_name,role,is_active", "role": "in.(employee,team_lead,project_manager)", "is_active": "eq.true", "limit": "300"},
+        )
+        people = {str(p.get("id")): p for p in candidates if p.get("id") and p.get("full_name")}
+        workload: dict[str, dict] = {user_id_: {"open_tasks": 0, "overdue_tasks": 0, "estimated_hours": 0} for user_id_ in people}
+        assignment_map: dict[str, set[str]] = {}
+        for task in tasks:
+            if task.get("assigned_to"):
+                assignment_map.setdefault(str(task.get("id")), set()).add(str(task["assigned_to"]))
+        for assignment in assignments:
+            if assignment.get("task_id") and assignment.get("user_id"):
+                assignment_map.setdefault(str(assignment["task_id"]), set()).add(str(assignment["user_id"]))
+        for task in tasks:
+            if str(task.get("status", "")).lower() == "completed":
+                continue
+            for assigned in assignment_map.get(str(task.get("id")), set()):
+                if assigned in workload:
+                    item = workload[assigned]
+                    item["open_tasks"] += 1
+                    if task.get("due_date") and task["due_date"] < today:
+                        item["overdue_tasks"] += 1
+                    item["estimated_hours"] += float(task.get("estimated_hours") or 0) / max(1, len(assignment_map.get(str(task.get("id")), set())))
+        context["employee_workload_visible_under_rls"] = [
+            {"name": people[person_id].get("full_name"), "role": people[person_id].get("role"), **counts}
+            for person_id, counts in workload.items()
+        ]
+    return context, role
+
+
+async def _assistant_staff_context(token: str, role: str) -> tuple[list[dict], list[dict], list[dict]]:
+    project_select = "id,name,description,status,priority,start_date,due_date,project_manager_id"
+    task_select = "id,title,description,status,priority,due_date,project_id,assigned_to,estimated_hours,actual_hours"
+    project_query = {"select": project_select, "order": "created_at.desc", "limit": "200"}
+    task_query = {"select": task_select, "order": "created_at.desc", "limit": "1000"}
+
+    # The general project policies allow QC and HR to inspect project records for
+    # compliance/reporting. Keep their copilot context limited to QC data instead.
+    if role in {"qc", "hr"}:
+        projects, tasks, assignments = await asyncio.gather(
+            _assistant_rows("projects", token, params={"select": project_select, "limit": "200"}, required=True),
+            _assistant_rows("tasks", token, params={"select": "id,title,status,priority,due_date,project_id", "limit": "1000"}, required=True),
+            _assistant_rows("task_assignees", token, params={"select": "task_id,user_id", "limit": "2000"}),
+        )
+        return projects, tasks, assignments
+
+    projects, tasks, assignments = await asyncio.gather(
+        _assistant_rows("projects", token, params=project_query, required=True),
+        _assistant_rows("tasks", token, params=task_query, required=True),
+        _assistant_rows("task_assignees", token, params={"select": "task_id,user_id", "limit": "2000"}),
+    )
+    return projects, tasks, assignments
+
+
+async def _assistant_client_context(token: str) -> tuple[list[dict], list[dict], list[dict]]:
+    requests, overview, deliveries = await asyncio.gather(
+        _assistant_rows("client_project_requests", token, params={"select": "id,name,description,status,priority,start_date,due_date,created_at", "order": "created_at.desc", "limit": "100"}, required=True),
+        _assistant_db_request("POST", "rpc/client_project_overview", token, json_body={}),
+        _assistant_rows("project_deliveries", token, params={"select": "folder_name,status,updated_at,project_id", "status": "eq.submitted_to_client", "order": "updated_at.desc", "limit": "100"}),
+    )
+    progress: list[dict] = []
+    if overview.status_code < 400:
+        payload = overview.json()
+        if isinstance(payload, list):
+            progress = payload[:100]
+        elif isinstance(payload, dict):
+            progress = payload.get("projects", payload.get("data", []))[:100]
+    return requests, progress, deliveries
+
+
+async def _assistant_notifications(token: str, table: str) -> list[dict]:
+    rows = await _assistant_rows(
+        table, token,
+        params={"select": "type,title,message,created_at,is_read,project_id", "order": "created_at.desc", "limit": "20"},
+    )
+    return [{"type": row.get("type"), "title": row.get("title"), "message": row.get("message"), "created_at": row.get("created_at"), "is_read": row.get("is_read")} for row in rows]
+
+
+class AssistantHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AssistantChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    history: list[AssistantHistoryMessage] = Field(default_factory=list, max_length=12)
+    document_ids: list[UUID] = Field(default_factory=list, max_length=MAX_DOCUMENTS_PER_MESSAGE)
+    language: Literal["en", "ta"] = "en"
+
+
+@app.post("/api/assistant/chat")
+async def assistant_chat(body: AssistantChatRequest, request: Request):
+    if not config.AI_API_KEY:
+        raise HTTPException(status_code=503, detail="QUADE Assist AI is not configured. Add AI_API_KEY to the FastAPI backend environment.")
+    token = bearer(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in to use QUADE Assist.")
+    user_id = await _assistant_user_id(token)
+    context, role = await _assistant_context(token, user_id)
+    documents = []
+    if body.document_ids:
+        requested = list(dict.fromkeys(str(doc_id) for doc_id in body.document_ids))
+        docs_response = await _assistant_rows(
+            "assistant_documents", token,
+            params={"select": "id,filename,extracted_text", "id": f"in.({','.join(requested)})", "created_by": f"eq.{user_id}"},
+            required=True,
+        )
+        if len(docs_response) != len(requested):
+            raise HTTPException(status_code=404, detail="One or more selected documents are no longer available to your account.")
+        documents = [{"filename": row.get("filename", "Document"), "extracted_text": str(row.get("extracted_text", ""))[:14000]} for row in docs_response]
+    context_text = json.dumps(context, ensure_ascii=False, separators=(",", ":"))[:35_000]
+    system = build_system_prompt(role, body.language, str(context.get("user", {}).get("name") or ""), context_text, documents, _quote_date().isoformat())
+    messages = [{"role": "system", "content": system}]
+    messages.extend(clean_history([{"role": item.role, "content": item.content} for item in body.history]))
+    messages.append({"role": "user", "content": body.message.strip()})
+    assert _client is not None
+    try:
+        response = await _client.post(
+            config.AI_API_URL,
+            headers={"Authorization": f"Bearer {config.AI_API_KEY}", "Content-Type": "application/json"},
+            json={"model": config.AI_MODEL, "messages": messages, "temperature": 0.25, "max_tokens": 1200},
+            timeout=config.AI_TIMEOUT,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="QUADE Assist took too long to respond. Please try again.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="QUADE Assist could not reach its AI provider.") from exc
+    if response.status_code >= 400:
+        # Provider responses can include request metadata; never pass those details or prompts to the browser.
+        raise HTTPException(status_code=503, detail="QUADE Assist could not get a response from its AI provider. Check the backend AI settings.")
+    try:
+        payload = response.json()
+        answer = payload["choices"][0]["message"]["content"]
+        if isinstance(answer, list):
+            answer = "\n".join(str(part.get("text", "")) for part in answer if isinstance(part, dict))
+        answer = str(answer).strip()
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="The AI provider returned an unreadable response.") from exc
+    if not answer:
+        raise HTTPException(status_code=502, detail="The AI provider returned an empty response. Please try again.")
+    return JSONResponse({"content": answer[:12000], "model": config.AI_MODEL}, headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/assistant/documents")
+async def assistant_upload_document(request: Request, file: UploadFile = File(...)):
+    token = bearer(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in to upload a document.")
+    user_id = await _assistant_user_id(token)
+    safe_filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()[:200]
+    try:
+        content = await file.read(MAX_DOCUMENT_BYTES + 1)
+    finally:
+        await file.close()
+    try:
+        file_type, extracted_text = extract_document(safe_filename, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    response = await _assistant_db_request(
+        "POST", "assistant_documents", token,
+        json_body={"created_by": user_id, "filename": safe_filename, "file_type": file_type, "extracted_text": extracted_text},
+        prefer="return=representation",
+    )
+    if response.status_code >= 400:
+        raise HTTPException(status_code=503, detail="The document could not be saved. Apply the QUADE Assist database migration and try again.")
+    try:
+        row = response.json()[0]
+    except (ValueError, IndexError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="The document was processed but its saved record could not be loaded.") from exc
+    return JSONResponse({"id": row.get("id"), "filename": row.get("filename"), "file_type": row.get("file_type"), "created_at": row.get("created_at")}, headers={"Cache-Control": "private, no-store"})
 
 
 async def _quote_for_day(user_id: str, quote_date: date, token: str) -> dict:
