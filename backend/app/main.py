@@ -27,6 +27,55 @@ from .assistant import (
 from .daily_quotes import get_quote_pool, quote_candidates
 from .rules import ALLOWED_METHODS, bearer, path_allowed, response_headers, upstream_headers
 
+ASSISTANT_PAGES = {
+    "admin": [
+        ("Overview Dashboard", "/admin"), ("Project Portfolio", "/admin/portfolio"),
+        ("Projects & Client Requests", "/admin/projects"), ("People", "/admin/people"),
+        ("Reporting Hierarchy", "/admin/hierarchy"), ("Attendance & Leave", "/admin/leave"),
+        ("QC Grade Reports", "/admin/qc-reports"), ("KPI Monitoring", "/admin/kpi"),
+        ("Documents", "/admin/documents"), ("Team Connect", "/admin/chat"),
+        ("QUADE Spotlight", "/admin/spotlight"), ("My Moments", "/admin/moments"),
+    ],
+    "hr": [
+        ("Overview Dashboard", "/hr"), ("People & Onboarding", "/hr/people"),
+        ("Teams", "/hr/teams"), ("Reporting Hierarchy", "/hr/hierarchy"),
+        ("My Attendance", "/hr/attendance"), ("Attendance & Leave", "/hr/leave"),
+        ("KPI Monitoring", "/hr/kpi"), ("HR Reports", "/hr/reports"),
+        ("Documents", "/hr/documents"), ("Team Connect", "/hr/chat"),
+        ("QUADE Spotlight", "/hr/spotlight"), ("My Moments", "/hr/moments"),
+    ],
+    "project_manager": [
+        ("Overview Dashboard", "/project-manager"), ("Projects & Tasks", "/project-manager/projects"),
+        ("Team Lead Worklogs", "/project-manager/worklog"), ("Documents", "/project-manager/documents"),
+        ("My Attendance", "/project-manager/attendance"), ("Leave", "/project-manager/leave"),
+        ("My KPI", "/project-manager/kpi"), ("Team Connect", "/project-manager/chat"),
+        ("QUADE Spotlight", "/project-manager/spotlight"), ("My Moments", "/project-manager/moments"),
+    ],
+    "team_lead": [
+        ("Overview", "/team-lead"), ("Projects & Tasks", "/team-lead/projects"),
+        ("Daily Worklog", "/team-lead/worklog"), ("My Team", "/team-lead/team"),
+        ("Documents", "/team-lead/documents"), ("My Attendance", "/team-lead/attendance"),
+        ("Leave", "/team-lead/leave"), ("My KPI", "/team-lead/kpi"),
+        ("Team Connect", "/team-lead/chat"), ("QUADE Spotlight", "/team-lead/spotlight"),
+        ("My Moments", "/team-lead/moments"),
+    ],
+    "employee": [
+        ("Overview", "/employee"), ("My Work", "/employee/work"),
+        ("Daily Worklog", "/employee/worklog"), ("Documents", "/employee/documents"),
+        ("My Attendance", "/employee/attendance"), ("Leave", "/employee/leave"),
+        ("My KPI", "/employee/kpi"), ("Team Connect", "/employee/chat"),
+        ("QUADE Spotlight", "/employee/spotlight"), ("My Moments", "/employee/moments"),
+    ],
+    "qc": [
+        ("QC Dashboard", "/qc"), ("My QC Projects", "/qc/projects"),
+        ("QC Reviews", "/qc/reviews"), ("QC Reports", "/qc/reports"),
+        ("Documents", "/qc/documents"), ("My Attendance", "/qc/attendance"),
+        ("Team Connect", "/qc/chat"), ("QUADE Spotlight", "/qc/spotlight"),
+        ("My Moments", "/qc/moments"),
+    ],
+    "client": [("Overview", "/client"), ("My Projects", "/client/projects"), ("New Request", "/client/new")],
+}
+
 app = FastAPI(title="QUADE Connect API", docs_url=None, redoc_url=None)
 app.add_middleware(
     CORSMiddleware,
@@ -197,6 +246,7 @@ async def _assistant_context(token: str, user_id: str) -> tuple[dict, str]:
         context = {
             "today": _quote_date().isoformat(),
             "user": {"name": profile.get("full_name"), "role": role},
+            "available_pages": ASSISTANT_PAGES.get(role, []),
             "client_requests": requests,
             "project_progress": overview,
             "released_project_folders": deliveries,
@@ -251,6 +301,7 @@ async def _assistant_context(token: str, user_id: str) -> tuple[dict, str]:
     context = {
         "today": today,
         "user": {"name": profile.get("full_name"), "role": role, "department": profile.get("department"), "designation": profile.get("designation")},
+        "available_pages": ASSISTANT_PAGES.get(role, []),
         "projects_visible_under_rls": project_context[:200],
         "open_tasks_visible_under_rls": open_tasks[:400],
         "deadline_totals": {
@@ -260,6 +311,7 @@ async def _assistant_context(token: str, user_id: str) -> tuple[dict, str]:
         },
         "recent_notifications_visible_under_rls": await _assistant_notifications(token, "work_notifications"),
     }
+    context.update(await _assistant_personal_context(token, user_id, role))
     if role in {"admin", "project_manager", "team_lead", "qc"}:
         qc_rows = await _assistant_rows(
             "qc_pdfs", token,
@@ -344,6 +396,35 @@ async def _assistant_client_context(token: str) -> tuple[list[dict], list[dict],
         elif isinstance(payload, dict):
             progress = payload.get("projects", payload.get("data", []))[:100]
     return requests, progress, deliveries
+
+
+async def _assistant_personal_context(token: str, user_id: str, role: str) -> dict:
+    """Read related workplace data through the user's JWT; RLS remains authoritative."""
+    broad_roles = role in {"admin", "hr"}
+    own_filter = {} if broad_roles else {"employee_id": f"eq.{user_id}"}
+    score_filter = {} if broad_roles else {"user_id": f"eq.{user_id}"}
+    moments_filter = {"user_id": f"eq.{user_id}"}
+    attendance, leaves, scores, moments = await asyncio.gather(
+        _assistant_rows("attendance", token, params={"select": "employee_id,attendance_date,status,check_in,check_out,work_hours", **own_filter, "order": "attendance_date.desc", "limit": "200"}),
+        _assistant_rows("leave_requests", token, params={"select": "employee_id,leave_type,start_date,end_date,status", **own_filter, "order": "start_date.desc", "limit": "200"}),
+        _assistant_rows("kpi_monthly_scores", token, params={"select": "user_id,reporting_month,overall_kpi,rating,trend_delta,insufficient_data", **score_filter, "order": "reporting_month.desc", "limit": "100"}),
+        _assistant_rows("moments", token, params={"select": "caption,category,moment_date,created_at", **moments_filter, "order": "moment_date.desc", "limit": "20"}) if role != "client" else asyncio.sleep(0, result=[]),
+    )
+    context = {
+        "attendance_records_visible_under_rls": attendance,
+        "leave_records_visible_under_rls": leaves,
+        "kpi_records_visible_under_rls": scores,
+        "my_recent_moments": moments,
+    }
+    # Only add names where the same authenticated user is allowed to read those profiles.
+    if broad_roles:
+        visible_ids = {str(row.get("employee_id")) for row in attendance + leaves if row.get("employee_id")}
+        visible_ids.update(str(row.get("user_id")) for row in scores if row.get("user_id"))
+        if visible_ids:
+            profiles = await _assistant_rows("profiles", token, params={"select": "id,full_name,role", "id": f"in.({','.join(sorted(visible_ids))})", "limit": "300"})
+            names = {str(row["id"]): {"name": row.get("full_name"), "role": row.get("role")} for row in profiles if row.get("id")}
+            context["authorized_people_names"] = names
+    return context
 
 
 async def _assistant_notifications(token: str, table: str) -> list[dict]:

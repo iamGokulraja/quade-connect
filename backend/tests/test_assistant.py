@@ -38,6 +38,15 @@ class AssistantHelpersTest(unittest.TestCase):
         self.assertIn("Do not create, delete, reassign", prompt)
         self.assertIn("Today's date: 2026-12-08", prompt)
 
+    def test_prompt_supports_natural_dialogue_case_variations_and_safe_actions(self):
+        prompt = build_system_prompt("employee", "en", "Raja", '{"available_pages":[["My Moments","/employee/moments"]]}', [], "2026-12-08")
+        self.assertIn("Treat a greeting as a greeting", prompt)
+        self.assertIn("incomplete or ambiguous message", prompt)
+        self.assertIn("'MY MOMENTS'", prompt)
+        self.assertIn("available_pages", prompt)
+        self.assertIn("do not publish or change records", prompt)
+        self.assertIn("Never reveal database IDs", prompt)
+
     def test_csv_document_extracts_tamil_and_english_text(self):
         file_type, content = extract_document("plan.csv", "Task,Status\nவரைபடம்,In progress\n".encode("utf-8"))
         self.assertEqual(file_type, "csv")

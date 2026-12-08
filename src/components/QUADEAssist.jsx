@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Check, ChevronDown, Clock3, Copy, FileText, Languages, LoaderCircle, MessageCircle, Paperclip, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 
-import { NAV } from "../config/nav";
 import { ROLE_LABEL } from "../lib/constants";
 import { supabase } from "../lib/supabaseClient";
 import { askQuadeAssist, uploadQuadeAssistDocument } from "../lib/assistantApi";
@@ -27,44 +26,7 @@ const PROMPTS_TA = {
   hr: ["குழுப் பணிச்சுமையைச் சுருக்குங்கள்", "கவனிக்க வேண்டிய காலக்கெடுகள் எவை?", "இன்றைய சுருக்கத்தைத் தருங்கள்"],
   qc: ["என் மதிப்பாய்வு பணிகளைச் சுருக்குங்கள்", "QC மதிப்பாய்வுக்காக என்ன காத்திருக்கிறது?", "இன்றைய மதிப்பாய்வுகளை வரிசைப்படுத்த உதவுங்கள்"],
 };
-const FEATURE_GUIDES = {
-  moment: {
-    label: "My Moments",
-    intro: "My Moments is where you can share and view personal highlights from your work life.",
-    next: "Open it to create a post, add a photo, or browse moments shared with you.",
-  },
-  spotlight: {
-    label: "QUADE Spotlight",
-    intro: "QUADE Spotlight is the company feed for announcements, stories, and team recognition.",
-    next: "Open it to browse the latest company posts and updates.",
-  },
-};
 const EMPTY_MESSAGES = [];
-
-const NAV_INTENT = /\b(where|how do i|how can i|open|take me|go to|show me|find)\b/i;
-const normalizeWords = (value) => String(value || "")
-  .normalize("NFKD")
-  .toLocaleLowerCase()
-  .replace(/[^\p{L}\p{N}]+/gu, " ")
-  .trim()
-  .replace(/\b(moments?|momentz|spot\s*lights?|spotlights?|stories|story|recognitions?)\b/g, (word) => {
-    if (/^moment/.test(word)) return "moment";
-    if (/^spot/.test(word)) return "spotlight";
-    if (/^stor/.test(word)) return "story";
-    return "recognition";
-  });
-const PAGE_HINTS = [
-  [/attendance|check.?in|check.?out/, /attendance/i],
-  [/leave|vacation|time off/, /leave/i],
-  [/work ?log|daily plan/, /worklog/i],
-  [/project|my work|task|board/, /projects|my work|tasks/i],
-  [/quality|\bqc\b|drawing|review|rework|pdf/, /qc reviews|reviews|drawings|qc projects/i],
-  [/document|file|upload|download/, /documents|files|my projects/i],
-  [/chat|message|conversation/, /team connect/i],
-  [/kpi|performance|goal/, /my kpi|kpi monitoring/i],
-  [/people|employee|team|reporting|hierarchy/, /people|teams|my team|hierarchy/i],
-  [/\bmoments?\b|\bspot\s*lights?\b|\bspotlights?\b|\bstories\b|\bstory\b|\brecognition\b/i, /my moments|quade spotlight|spotlight/i],
-];
 
 function recentCompleteTurns(messages, maxMessages = 12) {
   const result = [];
@@ -79,44 +41,6 @@ function recentCompleteTurns(messages, maxMessages = 12) {
     }
   }
   return result.slice(-maxMessages).map(({ role, content }) => ({ role, content }));
-}
-
-function navigationAnswer(question, links, language) {
-  if (!NAV_INTENT.test(question)) return null;
-  const lower = normalizeWords(question);
-  const page = PAGE_HINTS.find(([topic]) => topic.test(lower));
-  if (!page) return null;
-  const destination = links.find(({ label }) => page[1].test(label));
-  if (!destination) return null;
-  return language === "ta"
-    ? `[${destination.label}](${destination.to}) பக்கத்தைத் திறக்கவும். அங்கு உங்கள் பணிப் பங்கிற்கு அனுமதிக்கப்பட்ட விருப்பங்கள் மட்டும் காட்டப்படும்.`
-    : `Open [${destination.label}](${destination.to}) to continue. The options shown there follow your role permissions.`;
-}
-
-function normalizeDirectoryQuestion(question, links, language) {
-  // Page names typed alone (e.g. "my moments") are requests to open that page;
-  // ordinary sentence fragments should continue to the conversational model.
-  const normalized = normalizeWords(question);
-  const destination = links.find(({ label }) => {
-    const normalizedLabel = normalizeWords(label).replace(/^quade\s+/, "");
-    return normalizedLabel === normalized || normalizedLabel.replace(/\s+/g, "") === normalized.replace(/\s+/g, "");
-  });
-  if (!destination) return navigationAnswer(question, links, language);
-  return language === "ta"
-    ? `[${destination.label}](${destination.to}) பக்கத்தைத் திறக்கவும்.`
-    : `You can open [${destination.label}](${destination.to}) from the navigation menu.`;
-}
-
-function featureAnswer(question, links, language) {
-  const normalized = normalizeWords(question);
-  const key = /\bmoment\b/.test(normalized) ? "moment" : /\bspotlight\b/.test(normalized) ? "spotlight" : null;
-  if (!key) return null;
-  const feature = FEATURE_GUIDES[key];
-  const destination = links.find(({ label }) => normalizeWords(label).includes(key));
-  const link = destination ? `[${feature.label}](${destination.to})` : feature.label;
-  return language === "ta"
-    ? `${link}: ${key === "moment" ? "உங்கள் வேலை வாழ்க்கையின் தனிப்பட்ட சிறப்புகளைப் பகிரவும் பார்க்கவும்." : "நிறுவன அறிவிப்புகள் மற்றும் குழு பாராட்டுகளைப் பார்க்கவும்."} ${destination ? "பக்கத்தைத் திறக்கவும்." : "இந்த அம்சம் உங்கள் கணக்கில் இல்லை."}`
-    : `${feature.intro} ${feature.next}${destination ? ` ${link}.` : " This page is not available for your role."}`;
 }
 
 async function saveMessage(conversationId, userId, role, content) {
@@ -144,7 +68,6 @@ export default function QUADEAssist({ me }) {
   const listRef = useRef(null);
   const fileRef = useRef(null);
 
-  const links = useMemo(() => (NAV[me?.role] || []).flatMap((section) => section.items), [me?.role]);
   const prompts = (language === "ta" ? PROMPTS_TA : PROMPTS)[me?.role] || (language === "ta" ? PROMPTS_TA.employee : PROMPTS.employee);
   const conversationsQ = useQuery({
     queryKey: ["assistant-conversations", me?.id],
@@ -220,18 +143,14 @@ export default function QUADEAssist({ me }) {
       }
       if (options.persistUser !== false) await saveMessage(conversationId, me.id, "user", question);
 
-      const quickAnswer = featureAnswer(question, links, language) || normalizeDirectoryQuestion(question, links, language);
-      let content = quickAnswer;
-      if (!content) {
-        const history = options.history || recentCompleteTurns(messages);
-        const response = await askQuadeAssist({
-          message: question,
-          history: recentCompleteTurns(history),
-          document_ids: selectedDocsByConversation[conversationId] || [],
-          language,
-        });
-        content = response.content;
-      }
+      const history = options.history || recentCompleteTurns(messages);
+      const response = await askQuadeAssist({
+        message: question,
+        history: recentCompleteTurns(history),
+        document_ids: selectedDocsByConversation[conversationId] || [],
+        language,
+      });
+      const content = response.content;
       if (options.replaceMessageId) {
         const { error: updateError } = await supabase.from("assistant_messages").update({ content }).eq("id", options.replaceMessageId).eq("user_id", me.id);
         if (updateError) throw updateError;
