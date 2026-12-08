@@ -27,6 +27,18 @@ const PROMPTS_TA = {
   hr: ["குழுப் பணிச்சுமையைச் சுருக்குங்கள்", "கவனிக்க வேண்டிய காலக்கெடுகள் எவை?", "இன்றைய சுருக்கத்தைத் தருங்கள்"],
   qc: ["என் மதிப்பாய்வு பணிகளைச் சுருக்குங்கள்", "QC மதிப்பாய்வுக்காக என்ன காத்திருக்கிறது?", "இன்றைய மதிப்பாய்வுகளை வரிசைப்படுத்த உதவுங்கள்"],
 };
+const FEATURE_GUIDES = {
+  moment: {
+    label: "My Moments",
+    intro: "My Moments is where you can share and view personal highlights from your work life.",
+    next: "Open it to create a post, add a photo, or browse moments shared with you.",
+  },
+  spotlight: {
+    label: "QUADE Spotlight",
+    intro: "QUADE Spotlight is the company feed for announcements, stories, and team recognition.",
+    next: "Open it to browse the latest company posts and updates.",
+  },
+};
 const EMPTY_MESSAGES = [];
 
 const NAV_INTENT = /\b(where|how do i|how can i|open|take me|go to|show me|find)\b/i;
@@ -93,6 +105,18 @@ function normalizeDirectoryQuestion(question, links, language) {
   return language === "ta"
     ? `[${destination.label}](${destination.to}) பக்கத்தைத் திறக்கவும்.`
     : `You can open [${destination.label}](${destination.to}) from the navigation menu.`;
+}
+
+function featureAnswer(question, links, language) {
+  const normalized = normalizeWords(question);
+  const key = /\bmoment\b/.test(normalized) ? "moment" : /\bspotlight\b/.test(normalized) ? "spotlight" : null;
+  if (!key) return null;
+  const feature = FEATURE_GUIDES[key];
+  const destination = links.find(({ label }) => normalizeWords(label).includes(key));
+  const link = destination ? `[${feature.label}](${destination.to})` : feature.label;
+  return language === "ta"
+    ? `${link}: ${key === "moment" ? "உங்கள் வேலை வாழ்க்கையின் தனிப்பட்ட சிறப்புகளைப் பகிரவும் பார்க்கவும்." : "நிறுவன அறிவிப்புகள் மற்றும் குழு பாராட்டுகளைப் பார்க்கவும்."} ${destination ? "பக்கத்தைத் திறக்கவும்." : "இந்த அம்சம் உங்கள் கணக்கில் இல்லை."}`
+    : `${feature.intro} ${feature.next}${destination ? ` ${link}.` : " This page is not available for your role."}`;
 }
 
 async function saveMessage(conversationId, userId, role, content) {
@@ -196,7 +220,7 @@ export default function QUADEAssist({ me }) {
       }
       if (options.persistUser !== false) await saveMessage(conversationId, me.id, "user", question);
 
-      const quickAnswer = normalizeDirectoryQuestion(question, links, language);
+      const quickAnswer = featureAnswer(question, links, language) || normalizeDirectoryQuestion(question, links, language);
       let content = quickAnswer;
       if (!content) {
         const history = options.history || recentCompleteTurns(messages);
