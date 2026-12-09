@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Bell, Check, CheckCheck, X } from "lucide-react";
+import { Bell, LoaderCircle, Reply, Send, ThumbsUp, X } from "lucide-react";
 
 import { supabase } from "../lib/supabaseClient";
 import { fmtDate, todayStr } from "../lib/utils";
 import { useLeaveRequests } from "../hooks/leave";
 import { useProjectRooms } from "../hooks/projectChat";
 import { ROLE_BASE } from "../lib/constants";
+import { usePeople } from "../hooks/queries";
+import { splitMentions } from "../lib/chat";
 import toast from "../lib/toast";
 
 // Notification centre in the sidebar. Leave, Spotlight, Work, Chat, and QC events come from Supabase.
@@ -15,7 +17,16 @@ export default function NotificationBell({ me }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  const [replyingKey, setReplyingKey] = useState(null);
+  const [clockNow, setClockNow] = useState(0);
   const projectRooms = useProjectRooms(!!me);
+  const peopleQ = usePeople();
+  useEffect(() => {
+    const updateClock = () => setClockNow(Date.now());
+    updateClock();
+    const timer = window.setInterval(updateClock, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const { data: items = [], isError } = useQuery({
     queryKey: ["leave-notifications"],
     refetchInterval: 60000,
@@ -79,12 +90,26 @@ export default function NotificationBell({ me }) {
       return data || [];
     },
   });
+  const { data: replyRows = [] } = useQuery({
+    queryKey: ["notification-replies", me.id],
+    enabled: !!me.id,
+    refetchInterval: 60000,
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("notification_replies").select("*")
+        .order("created_at", { ascending: true }).limit(200);
+      if (error) throw error;
+      return data || [];
+    },
+  });
   const reqs = useLeaveRequests().data || [];
 
   if (isError && spError && workError && chatError && qcError) return null;
 
   const today = todayStr();
-  const soon = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+  const soonDate = new Date(`${today}T12:00:00`);
+  soonDate.setDate(soonDate.getDate() + 3);
+  const soon = todayStr(soonDate);
   const pending = reqs.filter((r) => r.status === "pending" && r.current_approver_id === me.id).length;
   const upcoming = reqs.filter((r) => r.employee_id === me.id && r.status === "approved" && r.start_date >= today && r.start_date <= soon);
   const all = [
@@ -96,6 +121,12 @@ export default function NotificationBell({ me }) {
   ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const unread = all.filter((n) => !n.is_read).length;
   const acknowledgementByKey = new Map(ackRows.map((row) => [`${row.source_table}:${row.notification_id}`, row]));
+  const peopleById = new Map((peopleQ.data || []).map((person) => [person.id, person]));
+  const repliesByKey = new Map();
+  replyRows.forEach((reply) => {
+    const key = `${reply.source_table}:${reply.notification_id}`;
+    repliesByKey.set(key, [...(repliesByKey.get(key) || []), reply]);
+  });
   const base = ROLE_BASE[me.role];
   const linkFor = (n) => {
     if (n.type === "client_project_submission") return me.role === "admin" ? `${base}/projects` : null;
@@ -138,10 +169,26 @@ export default function NotificationBell({ me }) {
       });
       if (error) throw error;
       await client.invalidateQueries({ queryKey: ["notification-acknowledgements", me.id] });
-      toast.success("Notification acknowledged.");
+      toast.success("You liked this notification.");
     } catch (error) {
       toast.error(error.message || "Could not acknowledge this notification.");
     }
+  };
+
+  const sendReply = async (notification, content, mentions) => {
+    const { error } = await supabase.rpc("notification_reply_create", {
+      p_source: notification.src,
+      p_notification_id: notification.id,
+      p_content: content,
+      p_mentions: mentions,
+    });
+    if (error) throw error;
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["notification-replies", me.id] }),
+      client.invalidateQueries({ queryKey: ["work-notifications", me.id] }),
+    ]);
+    setReplyingKey(null);
+    toast.success("Reply sent.");
   };
 
   return (
@@ -168,23 +215,101 @@ export default function NotificationBell({ me }) {
             const acknowledgement = acknowledgementByKey.get(`${n.src}:${n.id}`);
             const isAcknowledged = !!acknowledgement;
             const to = linkFor(n);
+            const notificationKey = `${n.src}:${n.id}`;
+            const threadReplies = repliesByKey.get(notificationKey) || [];
             return <div key={n.src + n.id} className={`border-b border-slate-700/60 p-3 ${n.src === "work_notifications" && n.is_urgent && !n.is_read ? "border-l-4 border-l-red-500 " : ""}${n.src === "qc_notifications" && !n.is_read ? "border-l-4 border-l-blue-500 " : ""}`}>
               <button type="button" onClick={() => { read([n]); if (to) { setOpen(false); navigate(to); } }} aria-label={`${n.title || "Notification"}${to ? ", open details" : ""}`} className={`block w-full text-left text-xs ${n.is_read ? "text-slate-500" : "text-slate-200"}`}>
                 {(n.title || n.src === "work_notifications") && <strong className={`mb-0.5 block ${n.is_read ? "text-slate-400" : n.src === "qc_notifications" ? "text-emerald-300" : n.src === "chat_notifications" ? "text-blue-300" : "text-red-400"}`}>{n.title}{n.src === "work_notifications" && n.due_date ? ` · due ${fmtDate(n.due_date)}` : ""}</strong>}
                 <span className="block">{n.message}</span>
-                <span className="mt-1 block text-[10px] text-slate-500">{new Date(n.created_at).toLocaleString("en-IN")}</span>
+                <RelativeTimestamp value={n.created_at} now={clockNow} className="mt-1 block text-[10px] text-slate-500" />
               </button>
               <div className="mt-2 flex items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-1.5" aria-label="Notification status">
                   <span className={`rounded-full px-2 py-0.5 text-[10px] ${n.is_read ? "bg-slate-700/70 text-slate-400" : "bg-blue-500/10 text-blue-200"}`}>{n.is_read ? "Read" : "Unread"}</span>
-                  {isAcknowledged && <span title={`Acknowledged ${new Date(acknowledgement.acknowledged_at).toLocaleString("en-IN")}`} className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200"><CheckCheck size={11} /> Acknowledged</span>}
+                  {isAcknowledged && <span title={`Liked ${new Date(acknowledgement.acknowledged_at).toLocaleString("en-IN")}`} className="inline-flex items-center gap-1 rounded-full bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-200"><ThumbsUp size={11} /> Liked</span>}
                 </div>
-                {!isAcknowledged && <button type="button" onClick={(event) => acknowledge(event, n)} aria-label="Acknowledge notification" className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/10"><Check size={12} /> Acknowledge</button>}
+                <div className="flex shrink-0 items-center gap-1">
+                  <button type="button" onClick={(event) => acknowledge(event, n)} aria-label={isAcknowledged ? "Notification liked" : "Like notification"} aria-pressed={isAcknowledged} disabled={isAcknowledged} className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition disabled:cursor-default ${isAcknowledged ? "text-sky-300" : "text-slate-300 hover:bg-sky-500/10 hover:text-sky-200"}`}><ThumbsUp size={14} className={isAcknowledged ? "fill-current" : ""} /> Like</button>
+                  <button type="button" onClick={() => setReplyingKey((current) => current === notificationKey ? null : notificationKey)} aria-expanded={replyingKey === notificationKey} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:bg-white/5 hover:text-white"><Reply size={14} /> Reply</button>
+                </div>
               </div>
+              {threadReplies.length > 0 && <div className="mt-2 space-y-2 border-l border-slate-700 pl-3">
+                {threadReplies.map((reply) => <div key={reply.id} className="rounded-lg bg-[#0D172A] px-2.5 py-2 text-xs">
+                  <p className="mb-1 font-semibold text-slate-200">{peopleById.get(reply.author_id)?.full_name || "A teammate"}<RelativeTimestamp value={reply.created_at} now={clockNow} className="ml-2 inline font-normal text-[10px] text-slate-500" /></p>
+                  <ReplyText reply={reply} peopleById={peopleById} />
+                </div>)}
+              </div>}
+              {replyingKey === notificationKey && <NotificationReply notification={n} people={(peopleQ.data || []).filter((person) => person.id !== me.id && person.role !== "client" && person.is_active !== false)} onSend={sendReply} onCancel={() => setReplyingKey(null)} />}
             </div>;
           })}
         </div>
       )}
     </div>
   );
+}
+
+function relativeTime(value, now) {
+  const elapsed = Math.max(0, now - new Date(value).getTime());
+  if (elapsed < 60_000) return "Just now";
+  const minutes = Math.floor(elapsed / 60_000);
+  if (minutes < 60) return `${minutes} min${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr${hours === 1 ? "" : "s"} ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days} day${days === 1 ? "" : "s"} ago`;
+  return new Date(value).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+}
+
+function RelativeTimestamp({ value, now, className = "" }) {
+  return <time dateTime={value} title={new Date(value).toLocaleString("en-IN")} className={className}>{relativeTime(value, now)}</time>;
+}
+
+function ReplyText({ reply, peopleById }) {
+  const names = (reply.mentioned_user_ids || []).map((id) => peopleById.get(id)?.full_name).filter(Boolean);
+  return <p className="whitespace-pre-wrap break-words leading-5 text-slate-300">{splitMentions(reply.content, names).map((part, index) => part.mention ? <span key={index} className="font-medium text-blue-300">{part.text}</span> : <span key={index}>{part.text}</span>)}</p>;
+}
+
+function NotificationReply({ notification, people, onSend, onCancel }) {
+  const [content, setContent] = useState("");
+  const [pickedMentions, setPickedMentions] = useState([]);
+  const [mention, setMention] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const matches = mention ? people.filter((person) => (person.full_name || "").toLowerCase().includes(mention.query.toLowerCase())).slice(0, 5) : [];
+
+  const updateContent = (event) => {
+    const value = event.target.value;
+    const caret = event.target.selectionStart;
+    setContent(value);
+    const match = /(^|\s)@([^\s@]{0,30})$/.exec(value.slice(0, caret));
+    setMention(match ? { query: match[2], start: caret - match[2].length - 1 } : null);
+  };
+  const pickMention = (person) => {
+    const before = content.slice(0, mention.start);
+    const after = content.slice(mention.start + mention.query.length + 1);
+    const insertion = `@${person.full_name} `;
+    setContent(before + insertion + after);
+    setPickedMentions((current) => current.some((item) => item.id === person.id) ? current : [...current, { id: person.id, name: person.full_name }]);
+    setMention(null);
+  };
+  const submit = async (event) => {
+    event.preventDefault();
+    if (!content.trim() || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const mentions = pickedMentions.filter((person) => content.includes(`@${person.name}`)).map((person) => person.id);
+      await onSend(notification, content.trim(), mentions);
+    } catch (err) {
+      setError(err.message || "Could not send your reply.");
+    } finally { setBusy(false); }
+  };
+
+  return <form onSubmit={submit} className="relative mt-2 rounded-xl border border-slate-700 bg-[#0D172A] p-2.5">
+    <label className="sr-only" htmlFor={`reply-${notification.id}`}>Reply and mention teammates</label>
+    <textarea id={`reply-${notification.id}`} autoFocus rows={2} maxLength={2000} value={content} onChange={updateContent} placeholder="Write a reply and mention others with @" className="w-full resize-y bg-transparent px-1 py-1 text-xs leading-5 text-slate-100 outline-none placeholder:text-slate-500" />
+    {mention && matches.length > 0 && <div className="absolute bottom-full left-2 right-2 z-[60] mb-1 overflow-hidden rounded-xl border border-slate-700 bg-[#111C32] shadow-xl" role="listbox" aria-label="Mention a teammate">{matches.map((person) => <button key={person.id} type="button" onClick={() => pickMention(person)} className="block w-full px-3 py-2 text-left text-xs text-slate-200 hover:bg-blue-500/15"><span className="font-medium">{person.full_name}</span><span className="ml-2 text-slate-500">{person.role?.replaceAll("_", " ")}</span></button>)}</div>}
+    {error && <p role="alert" className="px-1 pb-1 text-[11px] text-rose-300">{error}</p>}
+    <div className="mt-1 flex justify-end gap-1.5"><button type="button" onClick={onCancel} className="rounded-lg px-2.5 py-1.5 text-[11px] text-slate-400 hover:text-white">Cancel</button><button type="submit" disabled={!content.trim() || busy} className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50">{busy ? <LoaderCircle size={12} className="animate-spin" /> : <Send size={12} />}{busy ? "Sending…" : "Send reply"}</button></div>
+  </form>;
 }
