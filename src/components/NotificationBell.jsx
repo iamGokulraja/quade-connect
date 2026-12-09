@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Bell, LoaderCircle, Reply, Send, ThumbsUp, X } from "lucide-react";
+import { Bell, CheckCheck, LoaderCircle, Reply, Send, ThumbsUp, X } from "lucide-react";
 
 import { supabase } from "../lib/supabaseClient";
 import { fmtDate, todayStr } from "../lib/utils";
@@ -155,23 +155,32 @@ export default function NotificationBell({ me }) {
     const todo = list.filter((n) => !n.is_read);
     for (const src of [...new Set(todo.map((n) => n.src))]) {
       const mine = todo.filter((n) => n.src === src);
-      await supabase.from(src).update({ is_read: true }).in("id", mine.map((n) => n.id));
-      client.invalidateQueries({ queryKey: [mine[0].key] });
+      const ids = new Set(mine.map((n) => n.id));
+      client.setQueriesData({ queryKey: [mine[0].key] }, (current) =>
+        Array.isArray(current) ? current.map((item) => ids.has(item.id) ? { ...item, is_read: true } : item) : current,
+      );
+      const { error } = await supabase.from(src).update({ is_read: true }).in("id", [...ids]);
+      if (error) {
+        toast.error("Could not mark the notification as read.");
+        await client.invalidateQueries({ queryKey: [mine[0].key] });
+      }
     }
   };
 
-  const acknowledge = async (event, notification) => {
+  const toggleLike = async (event, notification) => {
     event.stopPropagation();
+    const wasLiked = acknowledgementByKey.has(`${notification.src}:${notification.id}`);
     try {
-      const { error } = await supabase.rpc("notification_acknowledge", {
+      const { data, error } = await supabase.rpc("notification_ack_toggle", {
         p_source: notification.src,
         p_notification_id: notification.id,
       });
       if (error) throw error;
       await client.invalidateQueries({ queryKey: ["notification-acknowledgements", me.id] });
-      toast.success("You liked this notification.");
+      const liked = Array.isArray(data) ? data[0]?.liked : data?.liked;
+      toast.success((liked ?? !wasLiked) ? "You liked this notification." : "Like removed.");
     } catch (error) {
-      toast.error(error.message || "Could not acknowledge this notification.");
+      toast.error(error.message || "Could not update this like.");
     }
   };
 
@@ -212,8 +221,7 @@ export default function NotificationBell({ me }) {
           {upcoming.map((r) => <p key={r.id} className="border-b border-slate-700/60 p-3 text-xs text-emerald-300">Your approved leave starts {fmtDate(r.start_date)}.</p>)}
           {all.length === 0 && pending === 0 && upcoming.length === 0 && <p className="p-4 text-xs text-slate-500">No notifications.</p>}
           {all.map((n) => {
-            const acknowledgement = acknowledgementByKey.get(`${n.src}:${n.id}`);
-            const isAcknowledged = !!acknowledgement;
+            const isAcknowledged = acknowledgementByKey.has(`${n.src}:${n.id}`);
             const to = linkFor(n);
             const notificationKey = `${n.src}:${n.id}`;
             const threadReplies = repliesByKey.get(notificationKey) || [];
@@ -224,12 +232,13 @@ export default function NotificationBell({ me }) {
                 <RelativeTimestamp value={n.created_at} now={clockNow} className="mt-1 block text-[10px] text-slate-500" />
               </button>
               <div className="mt-2 flex items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1.5" aria-label="Notification status">
-                  <span className={`rounded-full px-2 py-0.5 text-[10px] ${n.is_read ? "bg-slate-700/70 text-slate-400" : "bg-blue-500/10 text-blue-200"}`}>{n.is_read ? "Read" : "Unread"}</span>
-                  {isAcknowledged && <span title={`Liked ${new Date(acknowledgement.acknowledged_at).toLocaleString("en-IN")}`} className="inline-flex items-center gap-1 rounded-full bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-200"><ThumbsUp size={11} /> Liked</span>}
+                <div className="flex items-center" aria-label="Notification status">
+                  <button type="button" onClick={(event) => { event.stopPropagation(); if (!n.is_read) read([n]); }} title={n.is_read ? "Read" : "Mark as read"} aria-label={n.is_read ? "Notification read" : "Mark notification as read"} className={`rounded p-0.5 transition ${n.is_read ? "cursor-default text-blue-400" : "text-slate-600 hover:text-blue-400"}`}>
+                    <CheckCheck size={17} aria-hidden="true" />
+                  </button>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  <button type="button" onClick={(event) => acknowledge(event, n)} aria-label={isAcknowledged ? "Notification liked" : "Like notification"} aria-pressed={isAcknowledged} disabled={isAcknowledged} className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition disabled:cursor-default ${isAcknowledged ? "text-sky-300" : "text-slate-300 hover:bg-sky-500/10 hover:text-sky-200"}`}><ThumbsUp size={14} className={isAcknowledged ? "fill-current" : ""} /> Like</button>
+                  <button type="button" onClick={(event) => toggleLike(event, n)} aria-label={isAcknowledged ? "Remove like" : "Like notification"} aria-pressed={isAcknowledged} className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${isAcknowledged ? "text-sky-300" : "text-slate-300 hover:bg-sky-500/10 hover:text-sky-200"}`}><ThumbsUp size={14} className={isAcknowledged ? "fill-current" : ""} /> Like</button>
                   <button type="button" onClick={() => setReplyingKey((current) => current === notificationKey ? null : notificationKey)} aria-expanded={replyingKey === notificationKey} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:bg-white/5 hover:text-white"><Reply size={14} /> Reply</button>
                 </div>
               </div>
