@@ -61,7 +61,7 @@ export default function ProjectChats({ projects, initialProjectId = null, single
   if (rooms.error || convsQ.error) {
     return (
       <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-sm text-amber-200">
-        Project chat is not set up in the database yet. Run <code>QUADE_CONNECT_MASTER_MIGRATION.sql</code> in the Supabase SQL Editor, then reload.
+        Project chat data is unavailable. Please contact your administrator.
         <p className="mt-2 text-xs text-amber-300/80">{(rooms.error || convsQ.error).message}</p>
       </div>
     );

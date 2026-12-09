@@ -51,7 +51,7 @@ function Mine({ me }) {
         ))}
       </div>
       {planQ.isLoading ? <Loading /> : planQ.error ? (
-        <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">Worklog is not set up in the database yet. Run QUADE_CONNECT_MASTER_MIGRATION.sql, then reload. ({planQ.error.message})</p>
+        <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">Worklog data is unavailable. Please contact your administrator. ({planQ.error.message})</p>
       ) : (
         <>
           <WorklogSheet key={`${date}:${plan?.id || "new"}:${plan?.updated_at || ""}`} me={me} date={date} plan={plan} isToday={date === today} />

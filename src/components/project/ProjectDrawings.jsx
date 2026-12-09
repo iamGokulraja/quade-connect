@@ -102,7 +102,7 @@ export default function ProjectDrawings({ project, me, tasks = [], canUpload = t
       onDragOver={(e) => { if (canUpload && e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
       onDrop={(e) => { if (!canUpload) return; e.preventDefault(); setDragging(false); pick(e.dataTransfer.files); }}>
-      {err && <p className="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">Drawings are not set up in the database yet. Run QUADE_CONNECT_MASTER_MIGRATION.sql, then reload. ({err.message})</p>}
+      {err && <p className="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">Drawing data is unavailable. Please contact your administrator. ({err.message})</p>}
 
       {["team_lead", "project_manager", "admin"].includes(me.role) && <ProjectDeliveries projectId={project.id} me={me} drawings={drawings} allPdfs={allPdfs} />}
 
