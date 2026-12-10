@@ -76,7 +76,7 @@ ASSISTANT_PAGES = {
         ("Team Connect", "/qc/chat"), ("QUADE Spotlight", "/qc/spotlight"),
         ("My Moments", "/qc/moments"),
     ],
-    "client": [("Overview", "/client"), ("My Projects", "/client/projects"), ("New Request", "/client/new")],
+    "client": [("Overview", "/client"), ("My Projects", "/client/projects"), ("New Request", "/client/new"), ("Support", "/client/support")],
 }
 
 app = FastAPI(title="QUADE Connect API", docs_url=None, redoc_url=None)
