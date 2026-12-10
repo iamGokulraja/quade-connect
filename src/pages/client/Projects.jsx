@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { CalendarDays, Check, CheckCircle2, Clock3, FolderKanban, Pencil, Plus, Search, Send, Trash2, UserRound } from "lucide-react";
 
 import { supabase } from "../../lib/supabaseClient";
@@ -13,6 +14,8 @@ const EMPTY = { name: "", description: "", priority: "medium", start_date: "", d
 
 // Client dashboard: your projects at a glance, with create / edit / delete.
 export default function Projects({ startNew = false }) {
+  const location = useLocation();
+  const focusRequestId = location.state?.focusRequestId;
   const { data: me } = useMe();
   const requestsQ = useClientRequests();
   const projects = requestsQ.data || [];
@@ -27,6 +30,14 @@ export default function Projects({ startNew = false }) {
   const overviewQ = useClientOverview();
   const live = useMemo(() => overviewById(overviewQ.data), [overviewQ.data]);
   const load = () => requestsQ.refetch();
+
+  useEffect(() => {
+    if (!focusRequestId || loading) return;
+    const card = document.getElementById(`client-project-${focusRequestId}`);
+    if (!card) return;
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.focus({ preventScroll: true });
+  }, [focusRequestId, loading, requestsQ.data]);
 
   const stats = useMemo(() => {
     const open = projects.filter((p) => p.status !== "rejected");
@@ -127,7 +138,7 @@ export default function Projects({ startNew = false }) {
             const n = daysUntil(p.due_date);
             const late = n !== null && n < 0;
             return (
-              <article key={p.id} className="flex flex-col rounded-2xl border border-slate-700/70 bg-[#111C32] p-5 transition hover:border-blue-500/50">
+              <article id={`client-project-${p.id}`} key={p.id} tabIndex={-1} aria-label={`Project ${p.name}`} className={`flex flex-col rounded-2xl border bg-[#111C32] p-5 transition duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${focusRequestId === p.id ? "border-blue-400/80 shadow-lg shadow-blue-950/30" : "border-slate-700/70 hover:border-blue-500/50"}`}>
                 <div className="flex items-start justify-between gap-3">
                   <h3 className="min-w-0 text-lg font-semibold leading-snug text-white">{p.name}</h3>
                   <Badge status={p.status} label={p.status?.replace(/_/g, " ")} />
