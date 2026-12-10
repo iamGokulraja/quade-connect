@@ -51,6 +51,9 @@ _provider_defaults = _AI_PROVIDERS.get(AI_PROVIDER, ("", ""))
 AI_API_URL = os.getenv("AI_API_URL", _provider_defaults[0]).strip()
 AI_MODEL = os.getenv("AI_MODEL", _provider_defaults[1]).strip()
 AI_TIMEOUT = float(os.getenv("AI_TIMEOUT_SECONDS", "45"))
+# Separate PostgreSQL for the engineering workflow from the existing Supabase
+# data store. Never expose this credential to the browser.
+ENGINEERING_DATABASE_URL = os.getenv("ENGINEERING_DATABASE_URL", "").strip()
 
 
 def missing() -> list[str]:

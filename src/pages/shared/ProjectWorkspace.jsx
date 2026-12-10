@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ChartPie, Columns3, ChartGantt, FileText, FolderKanban, MessageCircle, Plus, Search, Table2, UserRound } from "lucide-react";
+import { ArrowLeft, ChartPie, Columns3, ChartGantt, FileText, FolderKanban, ListChecks, MessageCircle, Plus, Search, Table2, UserRound } from "lucide-react";
 
 import { supabase } from "../../lib/supabaseClient";
 import { ROLE_BASE } from "../../lib/constants";
@@ -22,6 +22,7 @@ import ColumnsModal from "../../components/board/ColumnsModal";
 import { AvatarStack } from "../../components/board/Avatars";
 import TaskModal from "../../components/board/TaskModal";
 import ProjectDrawings from "../../components/project/ProjectDrawings";
+import EngineeringWorkOrders from "../../components/project/EngineeringWorkOrders";
 import ProjectChats from "../../components/work/ProjectChats";
 import { CloneButton, ProgressBar } from "../../components/project/ProjectProgress";
 import { useQcPdfs } from "../../hooks/qc";
@@ -63,7 +64,9 @@ export default function ProjectWorkspace() {
   const [who, setWho] = useState("");
   const [error, setError] = useState("");
 
-  const tab = ["tasks", "drawings", "discussion"].includes(params.get("tab")) ? params.get("tab") : "tasks";
+  const canSeeEngineering = ["admin", "project_manager", "team_lead", "employee", "qc"].includes(me?.role);
+  const tabOptions = ["tasks", "drawings", "discussion", ...(canSeeEngineering ? ["work-orders"] : [])];
+  const tab = tabOptions.includes(params.get("tab")) ? params.get("tab") : "tasks";
   const setTab = (t) => setParams((p) => { t === "tasks" ? p.delete("tab") : p.set("tab", t); return p; }, { replace: true });
   const view = params.get("view") || "table";
   const selected = params.get("board") || "all";
@@ -172,6 +175,7 @@ export default function ProjectWorkspace() {
           { key: "tasks", label: "Tasks & Boards", icon: FolderKanban, badge: 0 },
           { key: "drawings", label: "Drawings & PDFs", icon: FileText, badge: reworkCount, danger: true },
           { key: "discussion", label: "Project Discussion", icon: MessageCircle, badge: chatUnread.perProject[project.id] || 0 },
+          ...(canSeeEngineering ? [{ key: "work-orders", label: "Work Orders", icon: ListChecks, badge: 0 }] : []),
         ].map((t) => (
           <button key={t.key} role="tab" aria-selected={tab === t.key} onClick={() => setTab(t.key)}
             className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition ${tab === t.key ? "bg-blue-600 text-white" : "text-slate-400 hover:text-white"}`}>
@@ -188,6 +192,9 @@ export default function ProjectWorkspace() {
       )}
       {tab === "discussion" && (
         <div className="mb-7"><ProjectChats single projects={[project]} initialProjectId={project.id} height="h-[calc(100vh-22rem)]" /></div>
+      )}
+      {tab === "work-orders" && canSeeEngineering && (
+        <div className="mb-7"><EngineeringWorkOrders project={project} /></div>
       )}
 
       {tab === "tasks" && <Card className="mb-7">

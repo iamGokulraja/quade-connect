@@ -89,7 +89,9 @@ app.add_middleware(
 )
 
 _client: httpx.AsyncClient | None = None
+_engineering_pool = None
 _assistant_logger = logging.getLogger("quade.assistant")
+_engineering_logger = logging.getLogger("quade.engineering")
 
 
 def _safe_request_id(value: str | None) -> str:
@@ -112,14 +114,30 @@ async def add_request_id(request: Request, call_next):
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _client
+    global _client, _engineering_pool
     _client = httpx.AsyncClient(timeout=config.REQUEST_TIMEOUT)
     if config.missing():
         print(f"WARNING: backend/.env is missing {', '.join(config.missing())}. Database requests will return 503.")
+    if config.ENGINEERING_DATABASE_URL:
+        try:
+            import asyncpg
+            _engineering_pool = await asyncpg.create_pool(
+                config.ENGINEERING_DATABASE_URL,
+                min_size=1,
+                max_size=5,
+                command_timeout=config.REQUEST_TIMEOUT,
+            )
+        except Exception as exc:
+            # Do not log a DSN or driver message; those may contain credentials.
+            _engineering_logger.warning("engineering_db.unavailable error_class=%s", type(exc).__name__)
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    global _engineering_pool
+    if _engineering_pool:
+        await _engineering_pool.close()
+        _engineering_pool = None
     if _client:
         await _client.aclose()
 
@@ -140,6 +158,7 @@ async def health():
                 "model_present": bool(config.AI_MODEL),
             },
         },
+        "engineering_database": {"configured": bool(config.ENGINEERING_DATABASE_URL)},
     }, status_code=200 if not miss else 503)
 
 
@@ -806,6 +825,140 @@ async def dismiss_daily_quote(body: DismissDailyQuote, request: Request):
     if not assigned:
         raise HTTPException(status_code=404, detail="Today's quote was not found.")
     return JSONResponse(assigned, headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/engineering/projects/{project_id}/work-orders")
+async def engineering_project_work_orders(project_id: str, request: Request):
+    """Read engineering work orders from the second PostgreSQL under the Supabase user's scope."""
+    if not config.ENGINEERING_DATABASE_URL or _engineering_pool is None:
+        raise HTTPException(status_code=503, detail="The engineering database is not connected yet.")
+    token = bearer(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in to view project work orders.")
+    try:
+        user_id = await _assistant_user_id(token)
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", project_id):
+            raise HTTPException(status_code=404, detail="Project not found or unavailable to your account.")
+
+        profiles = await _assistant_rows(
+            "profiles", token,
+            params={"select": "id,role,is_active", "id": f"eq.{user_id}", "limit": "1"},
+            required=True,
+        )
+        role = str(profiles[0].get("role") or "").lower() if profiles else ""
+        if role not in {"admin", "project_manager", "team_lead", "employee", "qc"}:
+            raise HTTPException(status_code=403, detail="You do not have access to engineering work orders.")
+
+        # An RLS-scoped Supabase lookup is the authorization check for the project
+        # before the second database is queried.
+        visible_projects = await _assistant_rows(
+            "projects", token,
+            params={"select": "id", "id": f"eq.{project_id}", "limit": "1"},
+            required=True,
+        )
+        if not visible_projects:
+            raise HTTPException(status_code=404, detail="Project not found or unavailable to your account.")
+
+        try:
+            from uuid import UUID as _UUID
+            supabase_project_id = _UUID(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Project not found or unavailable to your account.") from exc
+
+        async with _engineering_pool.acquire() as conn:
+            link = await conn.fetchrow(
+                "select engineering_project_id from public.quade_supabase_project_links where supabase_project_id = $1",
+                supabase_project_id,
+            )
+            if not link:
+                return {"project_linked": False, "identity_linked": True, "items": []}
+
+            engineering_user_id = None
+            if role in {"employee", "qc"}:
+                user_link = await conn.fetchrow(
+                    "select engineering_user_id from public.quade_supabase_user_links where supabase_user_id = $1",
+                    _UUID(user_id),
+                )
+                engineering_user_id = user_link["engineering_user_id"] if user_link else None
+                if not engineering_user_id:
+                    return {"project_linked": True, "identity_linked": False, "items": []}
+
+            filters = ""
+            query_args = [link["engineering_project_id"]]
+            if role == "employee":
+                query_args.append(engineering_user_id)
+                filters = " and (wo.assigned_engineer_id = $2 or wo.assigned_2d_engineer_id = $2)"
+            elif role == "qc":
+                query_args.append(engineering_user_id)
+                filters = " and wo.assigned_qc_id = $2"
+
+            work_orders = await conn.fetch(
+                """
+                select wo.id, wo.code, wo.title, wo.room_name, wo.room_number,
+                       wo.work_type, wo.product_type, wo.status, wo.eng_status,
+                       wo.qc_status, wo.priority, wo.due_date, wo.target_date,
+                       wo.eng_estimated_hours, wo.qc_estimated_hours,
+                       wo.eng_actual_hours, wo.qc_actual_hours,
+                       engineer.name as engineer_name, qc_user.name as qc_name
+                from public.work_orders wo
+                left join public.users engineer on engineer.id = coalesce(wo.assigned_engineer_id, wo.assigned_2d_engineer_id)
+                left join public.users qc_user on qc_user.id = wo.assigned_qc_id
+                where wo.project_id = $1
+                """ + filters + " order by coalesce(wo.due_date, wo.target_date) nulls last, wo.created_at desc",
+                *query_args,
+            )
+            order_ids = [row["id"] for row in work_orders]
+            breakdowns = []
+            if order_ids:
+                breakdown_filters = ""
+                breakdown_args = [order_ids]
+                if role == "employee":
+                    breakdown_args.append(engineering_user_id)
+                    breakdown_filters = " and b.assigned_engineer_id = $2"
+                elif role == "qc":
+                    breakdown_args.append(engineering_user_id)
+                    breakdown_filters = " and b.assigned_qc_id = $2"
+                breakdowns = await conn.fetch(
+                    """
+                    select b.id, b.work_order_id, b.category, b.task_name, b.status,
+                           b.estimated_hours, b.actual_hours, b.planned_date
+                    from public.work_order_breakdowns b
+                    where b.work_order_id = any($1::varchar[])
+                    """ + breakdown_filters + " order by b.sequence_order, b.created_at",
+                    *breakdown_args,
+                )
+
+        breakdowns_by_order = {}
+        for row in breakdowns:
+            breakdowns_by_order.setdefault(str(row["work_order_id"]), []).append({
+                "id": str(row["id"]), "category": row["category"], "task_name": row["task_name"],
+                "status": row["status"], "estimated_hours": row["estimated_hours"],
+                "actual_hours": row["actual_hours"],
+                "planned_date": row["planned_date"].isoformat() if row["planned_date"] else None,
+            })
+        items = [{
+            "id": str(row["id"]), "code": row["code"], "title": row["title"],
+            "room_name": row["room_name"], "room_number": row["room_number"],
+            "work_type": row["work_type"], "product_type": row["product_type"],
+            "status": row["status"], "engineering_status": row["eng_status"],
+            "qc_status": row["qc_status"], "priority": row["priority"],
+            "due_date": (row["due_date"] or row["target_date"]).isoformat() if (row["due_date"] or row["target_date"]) else None,
+            "engineering_estimated_hours": row["eng_estimated_hours"],
+            "qc_estimated_hours": row["qc_estimated_hours"],
+            "engineering_actual_hours": row["eng_actual_hours"],
+            "qc_actual_hours": row["qc_actual_hours"],
+            "engineer_name": row["engineer_name"], "qc_name": row["qc_name"],
+            "breakdowns": breakdowns_by_order.get(str(row["id"]), []),
+        } for row in work_orders]
+        return {"project_linked": True, "identity_linked": True, "items": items}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _engineering_logger.warning(
+            "engineering_work_orders.failed request_id=%s error_class=%s",
+            getattr(request.state, "request_id", "unknown"), type(exc).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Engineering work orders could not be loaded.") from exc
 
 
 @app.api_route("/api/{path:path}", methods=sorted(ALLOWED_METHODS))
