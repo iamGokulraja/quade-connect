@@ -1,7 +1,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, CheckCircle2, ClipboardList, Clock3, FolderKanban, RefreshCw } from "lucide-react";
+import { ArrowRight, CheckCircle2, ClipboardList, Clock3, FolderKanban, RefreshCw, Users } from "lucide-react";
 import { supabase } from "../../lib/supabaseClient";
 import { getEngineeringAdminSummary } from "../../lib/engineeringApi";
 
