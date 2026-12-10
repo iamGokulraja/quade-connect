@@ -923,7 +923,7 @@ async def engineering_project_work_orders(project_id: str, request: Request):
                     select b.id, b.work_order_id, b.category, b.task_name, b.status,
                            b.estimated_hours, b.actual_hours, b.planned_date
                     from public.work_order_breakdowns b
-                    where b.work_order_id = any($1::varchar[])
+                    where b.work_order_id = any($1::uuid[])
                     """ + breakdown_filters + " order by b.sequence_order, b.created_at",
                     *breakdown_args,
                 )
