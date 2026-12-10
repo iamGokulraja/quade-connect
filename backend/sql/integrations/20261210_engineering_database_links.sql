@@ -38,6 +38,9 @@ BEGIN
             FOREIGN KEY (engineering_project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
     END IF;
 
+    -- The deployed engineering database does not necessarily expose a public.users
+    -- table. User links are intentionally UUID values without a foreign key; the API
+    -- uses them only to filter work assigned to the signed-in Supabase user.
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'quade_supabase_user_links'
@@ -48,15 +51,8 @@ BEGIN
         ALTER TABLE public.quade_supabase_user_links
             ALTER COLUMN engineering_user_id TYPE uuid USING engineering_user_id::uuid;
     END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'public.quade_supabase_user_links'::regclass
-          AND conname = 'quade_supabase_user_links_engineering_user_id_fkey'
-    ) THEN
-        ALTER TABLE public.quade_supabase_user_links
-            ADD CONSTRAINT quade_supabase_user_links_engineering_user_id_fkey
-            FOREIGN KEY (engineering_user_id) REFERENCES public.users(id) ON DELETE CASCADE;
-    END IF;
+    ALTER TABLE public.quade_supabase_user_links
+        DROP CONSTRAINT IF EXISTS quade_supabase_user_links_engineering_user_id_fkey;
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_quade_supabase_project_links_engineering

@@ -887,22 +887,42 @@ async def engineering_project_work_orders(project_id: str, request: Request):
             query_args = [link["engineering_project_id"]]
             if role == "employee":
                 query_args.append(engineering_user_id)
-                filters = " and (wo.assigned_engineer_id = $2 or wo.assigned_2d_engineer_id = $2)"
+                filters = """
+                    and (
+                        wo.assigned_engineer_id = $2
+                        or wo.assigned_2d_engineer_id = $2
+                        or exists (
+                            select 1 from public.work_order_breakdowns assigned_breakdown
+                            where assigned_breakdown.work_order_id = wo.id
+                              and assigned_breakdown.assigned_engineer_id = $2
+                        )
+                    )
+                """
             elif role == "qc":
                 query_args.append(engineering_user_id)
-                filters = " and wo.assigned_qc_id = $2"
+                filters = """
+                    and (
+                        wo.assigned_qc_id = $2
+                        or exists (
+                            select 1 from public.work_order_breakdowns assigned_breakdown
+                            where assigned_breakdown.work_order_id = wo.id
+                              and assigned_breakdown.assigned_qc_id = $2
+                        )
+                    )
+                """
 
             work_orders = await conn.fetch(
                 """
-                select wo.id, wo.code, wo.title, wo.room_name, wo.room_number,
+                select wo.id, wo.code, wo.wo_number, wo.title, wo.scope,
+                       wo.room_name, wo.room_number, wo.mod_number, wo.level,
+                       wo.quantity, wo.is_mockup, wo.rfi_ref, wo.arch_plan_ref,
+                       wo.arch_elevation_ref, wo.similar_elevation_ref,
                        wo.work_type, wo.product_type, wo.status, wo.eng_status,
                        wo.qc_status, wo.priority, wo.due_date, wo.target_date,
                        wo.eng_estimated_hours, wo.qc_estimated_hours,
                        wo.eng_actual_hours, wo.qc_actual_hours,
-                       engineer.name as engineer_name, qc_user.name as qc_name
+                       wo.eng_planned_date, wo.qc_planned_date
                 from public.work_orders wo
-                left join public.users engineer on engineer.id = coalesce(wo.assigned_engineer_id, wo.assigned_2d_engineer_id)
-                left join public.users qc_user on qc_user.id = wo.assigned_qc_id
                 where wo.project_id = $1
                 """ + filters + " order by coalesce(wo.due_date, wo.target_date) nulls last, wo.created_at desc",
                 *query_args,
@@ -938,7 +958,13 @@ async def engineering_project_work_orders(project_id: str, request: Request):
             })
         items = [{
             "id": str(row["id"]), "code": row["code"], "title": row["title"],
+            "work_order_number": row["wo_number"], "scope": row["scope"],
             "room_name": row["room_name"], "room_number": row["room_number"],
+            "mod_number": row["mod_number"], "level": row["level"],
+            "quantity": row["quantity"], "is_mockup": row["is_mockup"],
+            "rfi_ref": row["rfi_ref"], "arch_plan_ref": row["arch_plan_ref"],
+            "arch_elevation_ref": row["arch_elevation_ref"],
+            "similar_elevation_ref": row["similar_elevation_ref"],
             "work_type": row["work_type"], "product_type": row["product_type"],
             "status": row["status"], "engineering_status": row["eng_status"],
             "qc_status": row["qc_status"], "priority": row["priority"],
@@ -947,7 +973,8 @@ async def engineering_project_work_orders(project_id: str, request: Request):
             "qc_estimated_hours": row["qc_estimated_hours"],
             "engineering_actual_hours": row["eng_actual_hours"],
             "qc_actual_hours": row["qc_actual_hours"],
-            "engineer_name": row["engineer_name"], "qc_name": row["qc_name"],
+            "engineering_planned_date": row["eng_planned_date"].isoformat() if row["eng_planned_date"] else None,
+            "qc_planned_date": row["qc_planned_date"].isoformat() if row["qc_planned_date"] else None,
             "breakdowns": breakdowns_by_order.get(str(row["id"]), []),
         } for row in work_orders]
         return {"project_linked": True, "identity_linked": True, "items": items}
