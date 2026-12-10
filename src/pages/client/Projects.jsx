@@ -199,16 +199,27 @@ export default function Projects({ startNew = false }) {
   );
 }
 
-const STEPS = ["Request", "Team setup", "Production & QC", "Client review", "Approved"];
+const CLIENT_FLOW_STAGES = [
+  { label: "Client intake", short: "Intake" },
+  { label: "Admin review", short: "Review" },
+  { label: "Team assigned", short: "Team" },
+  { label: "Engineering", short: "Work" },
+  { label: "QC check", short: "QC" },
+  { label: "Client review", short: "Client" },
+  { label: "Client sign-off", short: "Released" },
+];
+
 function workflowState(status, live, deliveries) {
   if (status === "rejected") return { index: -1, detail: "Request not accepted" };
-  if (deliveries.some((delivery) => delivery.status === "client_approved")) return { index: 4, detail: "Approved by you" };
-  if (deliveries.some((delivery) => delivery.status === "submitted_to_client")) return { index: 3, detail: "Waiting for your review" };
-  if (deliveries.some((delivery) => delivery.status === "client_rework_requested")) return { index: 2, detail: "Changes requested · team update in progress" };
-  if (live) return { index: 2, detail: live.stage === "Completed" ? "Team work complete · awaiting client submission" : "Work and quality checks in progress" };
-  if (status === "accepted") return { index: 1, detail: "Request accepted · team setup" };
-  if (status === "under_review") return { index: 0, detail: "Request under review" };
-  return { index: 0, detail: "Request submitted" };
+  if (deliveries.some((delivery) => delivery.status === "client_approved")) return { index: 6, detail: "Client approved the submitted folder" };
+  if (deliveries.some((delivery) => delivery.status === "submitted_to_client")) return { index: 5, detail: "Folder is waiting for your review" };
+  if (deliveries.some((delivery) => delivery.status === "client_rework_requested")) return { index: 3, detail: "Changes requested · the team is updating the folder" };
+  if (live && live.drawings_total > 0 && live.drawings_approved >= live.drawings_total) return { index: 4, detail: "QC approved · awaiting Project Manager submission" };
+  if (live && (live.tasks_done > 0 || live.stage === "Completed")) return { index: 3, detail: live.stage === "Completed" ? "Project work is complete · folder is not yet submitted for client review" : "Engineering work is in progress" };
+  if (live?.manager) return { index: 2, detail: `Team assigned${live.manager ? ` · ${live.manager}` : ""}` };
+  if (live || status === "accepted") return { index: 1, detail: "Request accepted · project setup" };
+  if (status === "under_review") return { index: 0, detail: "Request is under admin review" };
+  return { index: 0, detail: "Request submitted · waiting for admin review" };
 }
 
 // Where the project stands, plus real progress once the team has started
@@ -218,15 +229,17 @@ function Journey({ status, live, deliveries, deliveriesLoading }) {
   if (at === -1) return <p className="mt-4 rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-300">This request was not accepted. Please contact the team if you have questions.</p>;
   return (
     <div className="mt-4 space-y-3">
-      <ol className="flex items-center" aria-label={`Project workflow. Current stage: ${state.detail}`}>
-        {STEPS.map((l, n) => (
-          <li key={l} className="flex min-w-0 flex-1 items-center last:flex-none" title={l}>
-            <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[10px] font-bold ${n < at ? "bg-emerald-500 text-white" : n === at ? "bg-blue-600 text-white ring-4 ring-blue-500/25" : "bg-slate-700 text-slate-400"}`}>{n < at ? <Check size={12} /> : n + 1}</span>
-            {n < STEPS.length - 1 && <span className={`mx-1 h-0.5 flex-1 ${n < at ? "bg-emerald-500" : "bg-slate-700"}`} />}
+      <ol className="grid grid-cols-7" aria-label={`Project workflow. Current stage: ${state.detail}`}>
+        {CLIENT_FLOW_STAGES.map(({ label, short }, n) => (
+          <li key={label} className="min-w-0 text-center" title={label}>
+            <span className="flex items-center">
+              <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[10px] font-bold ${n < at ? "bg-emerald-500 text-white" : n === at ? "bg-blue-600 text-white ring-4 ring-blue-500/25" : "bg-slate-700 text-slate-400"}`}>{n < at ? <Check size={12} /> : n + 1}</span>
+              {n < CLIENT_FLOW_STAGES.length - 1 && <span className={`mx-1 h-0.5 flex-1 ${n < at ? "bg-emerald-500" : "bg-slate-700"}`} />}
+            </span>
+            <span className={`mt-1 block truncate text-[9px] sm:text-[10px] ${n === at ? "font-semibold text-blue-200" : n < at ? "text-emerald-300" : "text-slate-500"}`}>{short}</span>
           </li>
         ))}
       </ol>
-      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500"><span>{STEPS[0]}</span><span>{STEPS[2]}</span><span>{STEPS[4]}</span></div>
       <p className="text-xs font-semibold text-blue-200">{deliveriesLoading && live ? "Syncing folder review status…" : state.detail}</p>
       {live && (
         <div className="space-y-3 rounded-xl bg-[#0D172A] p-3.5">
