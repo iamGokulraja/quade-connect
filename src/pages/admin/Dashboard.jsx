@@ -146,8 +146,8 @@ function Dashboard() {
           task.status?.toLowerCase() !== "completed"
       ).length;
 
-      // Load optional sources without making the existing dashboard fail when
-      // table access or the separate engineering database is unavailable.
+      // Load optional Supabase work-order sources without making this dashboard
+      // fail when the engineering tables have not been installed yet.
       const dates = Array.from({ length: 7 }, (_, index) => {
         const value = new Date(`${currentDate}T12:00:00`);
         value.setDate(value.getDate() - (6 - index));
@@ -208,9 +208,9 @@ function Dashboard() {
 
   const cards = [
     { title: "Total Projects", value: stats.totalProjects, detail: "Visible in your workspace", icon: FolderKanban, color: "cyan" },
-    { title: "Active Work Orders", value: engineeringSummary?.active_work_orders ?? "—", detail: engineeringSummary ? `${engineeringSummary.linked_project_count} linked · ${engineeringSummary.unlinked_project_count} unlinked` : "Engineering database not connected", icon: ClipboardList, color: "violet" },
+    { title: "Active Work Orders", value: engineeringSummary?.active_work_orders ?? "—", detail: engineeringSummary ? `${engineeringSummary.linked_project_count} projects with work orders` : "Work-order tables are not available in Supabase", icon: ClipboardList, color: "violet" },
     { title: "Pending QC", value: stats.pendingQc ?? "—", detail: stats.pendingQc == null ? "QC records unavailable" : "Awaiting or under review", icon: CheckCircle2, color: "amber" },
-    { title: "Total Hours", value: engineeringSummary?.total_hours != null ? `${Number(engineeringSummary.total_hours).toFixed(1)}h` : `${stats.totalHours.toFixed(1)}h`, detail: engineeringSummary?.total_hours != null ? "Engineering time logged" : "Logged against QUADE tasks", icon: Clock3, color: "indigo" },
+    { title: "Total Hours", value: `${stats.totalHours.toFixed(1)}h`, detail: "Logged against QUADE tasks", icon: Clock3, color: "indigo" },
   ];
 
   const colorStyles = {
@@ -347,7 +347,7 @@ function Dashboard() {
           <article className="rounded-xl border border-slate-700/70 bg-[#111827] p-5">
             <div className="mb-5 flex flex-wrap items-start justify-between gap-2">
               <div><h2 className="text-base font-semibold text-white">Weekly Hours Logged</h2><p className="mt-1 text-xs text-slate-400">Hours recorded over the last 7 days.</p></div>
-              <span className="rounded-md border border-indigo-500/20 bg-indigo-500/10 px-2 py-1 text-[10px] font-medium text-indigo-300">{engineeringSummary?.weekly_hours ? "Engineering" : "QUADE task logs"}</span>
+              <span className="rounded-md border border-indigo-500/20 bg-indigo-500/10 px-2 py-1 text-[10px] font-medium text-indigo-300">{engineeringSummary?.weekly_hours ? "Work-order logs" : "QUADE task logs"}</span>
             </div>
             {weeklyHours.length === 0 || weeklyHours.every((item) => !Number(item.hours || 0)) ? <div className="grid h-56 place-items-center text-sm text-slate-500">No hours logged this week.</div> : (
               <div className="flex h-56 items-end gap-2 border-b border-l border-slate-700/70 px-2 pb-0 pt-4 sm:gap-4" role="img" aria-label="Bar chart of hours logged for each of the last seven days">
@@ -358,7 +358,7 @@ function Dashboard() {
                 })}
               </div>
             )}
-            {engineeringSummary?.unlinked_project_count > 0 && <p className="mt-3 text-xs text-amber-300">Hours include linked projects only. {engineeringSummary.unlinked_project_count} project(s) still need mapping.</p>}
+            {engineeringSummary?.unlinked_project_count > 0 && <p className="mt-3 text-xs text-slate-400">{engineeringSummary.unlinked_project_count} visible project(s) do not have work orders yet.</p>}
           </article>
         </section>
 

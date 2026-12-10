@@ -194,7 +194,7 @@ export default function ProjectWorkspace() {
         <div className="mb-7"><ProjectChats single projects={[project]} initialProjectId={project.id} height="h-[calc(100vh-22rem)]" /></div>
       )}
       {tab === "work-orders" && canSeeEngineering && (
-        <div className="mb-7"><EngineeringWorkOrders project={project} /></div>
+        <div className="mb-7"><EngineeringWorkOrders project={project} me={me} /></div>
       )}
 
       {tab === "tasks" && <Card className="mb-7">
