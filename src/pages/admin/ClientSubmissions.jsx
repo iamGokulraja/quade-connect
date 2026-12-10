@@ -6,8 +6,9 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { Check, ChevronDown, FolderKanban, Search, UserRound } from "lucide-react";
+import { Check, ChevronDown, Eye, FileText, FolderKanban, Search, UserRound, XCircle } from "lucide-react";
 import { supabase } from "../../lib/supabaseClient";
+import CanvasPdfViewer from "../../components/CanvasPdfViewer";
 
 function managerPickerPlacement(anchor) {
   if (!anchor) return null;
@@ -37,6 +38,7 @@ function ClientSubmissions() {
   const [editingProject, setEditingProject] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [message, setMessage] = useState("");
+  const [previewFile, setPreviewFile] = useState(null);
 
   useEffect(() => {
     if (!selectedRequest) return undefined;
@@ -210,6 +212,46 @@ function ClientSubmissions() {
 
   const isConverted = (requestId) =>
     convertedRequestIds.includes(requestId);
+
+  const { data: requestFiles = [], isLoading: requestFilesLoading } = useQuery({
+    queryKey: ["admin-request-files", selectedRequest?.id],
+    enabled: !!selectedRequest?.id,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("client_project_request_files")
+        .select("id,file_name,storage_path,content_type,size_bytes,created_at")
+        .eq("request_id", selectedRequest.id)
+        .order("created_at", { ascending: false });
+      if (error) return [];
+      return data || [];
+    },
+  });
+
+  const openRequestFilePreview = async (file) => {
+    const { data, error } = await supabase.storage.from("client-project-files").createSignedUrl(file.storage_path, 300);
+    if (error || !data?.signedUrl) {
+      setMessage(error?.message || "Could not open file preview.");
+      return;
+    }
+    setPreviewFile({ url: data.signedUrl, name: file.file_name, mime: file.content_type || "application/pdf" });
+  };
+
+  const requestStatusMutation = useMutation({
+    mutationFn: async ({ requestId, status }) => {
+      const { error } = await supabase
+        .from("client_project_requests")
+        .update({ status })
+        .eq("id", requestId);
+      if (error) throw error;
+      return status;
+    },
+    onSuccess: async (status) => {
+      setMessage(status === "rejected" ? "Client submission rejected." : "Submission marked under review.");
+      setSelectedRequest(null);
+      await refreshProjectData();
+    },
+    onError: (err) => setMessage(err.message),
+  });
 
   // Refresh related data after changes
   const refreshProjectData = async () => {
@@ -597,6 +639,32 @@ function ClientSubmissions() {
                   {selectedRequest.description && <p className="mt-4 border-t border-slate-800 pt-3 text-sm leading-relaxed text-slate-300"><span className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Project description</span>{selectedRequest.description}</p>}
                 </div>
 
+                {/* Attached Client Files */}
+                <div className="rounded-xl border border-slate-700 bg-slate-950/50 p-4">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Submitted Files ({requestFiles.length})</span>
+                  </div>
+                  {requestFilesLoading ? (
+                    <p className="text-xs text-slate-500">Loading attached files…</p>
+                  ) : requestFiles.length === 0 ? (
+                    <p className="text-xs text-slate-500">No files attached to this client submission.</p>
+                  ) : (
+                    <ul className="divide-y divide-slate-800">
+                      {requestFiles.map((f) => (
+                        <li key={f.id} className="flex items-center justify-between gap-2 py-2 text-xs">
+                          <span className="flex min-w-0 items-center gap-2 text-slate-200">
+                            <FileText size={14} className="shrink-0 text-blue-400" />
+                            <span className="truncate">{f.file_name}</span>
+                          </span>
+                          <button type="button" onClick={() => openRequestFilePreview(f)} className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600/20 px-2.5 py-1 font-semibold text-blue-300 hover:bg-blue-600 hover:text-white">
+                            <Eye size={12} /> Preview
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
                 <div>
                   <label id="allocation-manager-label" className="mb-2 block text-sm font-medium text-slate-200">Available Project Manager</label>
                   <div className="relative">
@@ -654,11 +722,32 @@ function ClientSubmissions() {
                 {message && <p role="alert" className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-sm text-red-300">{message}</p>}
               </div>
 
-              <footer className="flex flex-col-reverse gap-3 border-t border-slate-700/80 p-5 sm:flex-row sm:justify-end sm:p-6">
-                <button type="button" disabled={createProjectMutation.isPending} onClick={() => { setSelectedRequest(null); setSelectedManager(""); }} className="rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-300 hover:bg-white/5 disabled:opacity-50">Cancel</button>
-                <button type="button" disabled={!selectedManager || createProjectMutation.isPending || managersLoading || !!managersError} onClick={() => createProjectMutation.mutate()} className="rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50">{createProjectMutation.isPending ? "Allocating project…" : "Confirm Allocation"}</button>
+              <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-700/80 p-5 sm:p-6">
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={requestStatusMutation.isPending || createProjectMutation.isPending} onClick={() => requestStatusMutation.mutate({ requestId: selectedRequest.id, status: "under_review" })} className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 disabled:opacity-50">
+                    Mark Under Review
+                  </button>
+                  <button type="button" disabled={requestStatusMutation.isPending || createProjectMutation.isPending} onClick={() => { if (window.confirm(`Reject "${selectedRequest.name}"?`)) requestStatusMutation.mutate({ requestId: selectedRequest.id, status: "rejected" }); }} className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs font-semibold text-red-300 hover:bg-red-500/20 disabled:opacity-50">
+                    <XCircle size={14} /> Reject
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={createProjectMutation.isPending} onClick={() => { setSelectedRequest(null); setSelectedManager(""); }} className="rounded-xl border border-slate-700 px-5 py-2.5 text-sm font-semibold text-slate-300 hover:bg-white/5 disabled:opacity-50">Cancel</button>
+                  <button type="button" disabled={!selectedManager || createProjectMutation.isPending || managersLoading || !!managersError} onClick={() => createProjectMutation.mutate()} className="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50">{createProjectMutation.isPending ? "Allocating project…" : "Confirm Allocation"}</button>
+                </div>
               </footer>
             </section>
+          </div>
+        )}
+
+        {previewFile && (
+          <div className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm" onClick={() => setPreviewFile(null)}>
+            <div className="w-full max-w-5xl" onClick={(e) => e.stopPropagation()}>
+              <div className="mb-2 flex justify-end">
+                <button type="button" onClick={() => setPreviewFile(null)} className="rounded-lg border border-slate-700 bg-[#111C32] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">Close Preview</button>
+              </div>
+              <CanvasPdfViewer url={previewFile.url} fileName={previewFile.name} mimeType={previewFile.mime} heightClass="h-[78vh]" />
+            </div>
           </div>
         )}
 

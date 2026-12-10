@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, ChevronDown, Clock3, Copy, FileText, Languages, LoaderCircle, MessageCircle, Paperclip, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { Bot, Check, ChevronDown, Clock3, Copy, FileText, HelpCircle, Languages, LoaderCircle, MessageCircle, Paperclip, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 
 import { ROLE_LABEL } from "../lib/constants";
 import { supabase } from "../lib/supabaseClient";
 import { streamQuadeAssist, uploadQuadeAssistDocument } from "../lib/assistantApi";
+import { useTechnicalQuestions } from "../hooks/mergedFeatures";
 import toast from "../lib/toast";
 import MarkdownMessage from "./assistant/MarkdownMessage";
 
@@ -66,8 +67,10 @@ export default function QUADEAssist({ me }) {
   const [showDocuments, setShowDocuments] = useState(false);
   const [selectedDocsByConversation, setSelectedDocsByConversation] = useState({});
   const [copiedId, setCopiedId] = useState(null);
+  const [escalatedIds, setEscalatedIds] = useState({});
   const listRef = useRef(null);
   const fileRef = useRef(null);
+  const techQuestions = useTechnicalQuestions(me?.id);
 
   const prompts = (language === "ta" ? PROMPTS_TA : PROMPTS)[me?.role] || (language === "ta" ? PROMPTS_TA.employee : PROMPTS.employee);
   const conversationsQ = useQuery({
@@ -115,6 +118,11 @@ export default function QUADEAssist({ me }) {
   useEffect(() => {
     if (open) listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, pendingTurn, open, showHistory, showDocuments]);
+  useEffect(() => {
+    const onOpenEvent = () => setOpen(true);
+    window.addEventListener("quade:open-ai-chat", onOpenEvent);
+    return () => window.removeEventListener("quade:open-ai-chat", onOpenEvent);
+  }, []);
   useEffect(() => {
     if (!open) return undefined;
     const closeOnEscape = (event) => { if (event.key === "Escape") setOpen(false); };
@@ -267,7 +275,22 @@ export default function QUADEAssist({ me }) {
                       <div className="mt-3 flex flex-wrap gap-2">{prompts.map((prompt) => <button key={prompt} type="button" onClick={() => runQuestion(prompt)} className="rounded-full border border-slate-600 px-2.5 py-1.5 text-left text-xs text-slate-300 transition hover:border-blue-400/60 hover:text-white">{prompt}</button>)}</div>
                     </div>
                   </div>
-                ) : messages.map((message, index) => <ChatMessage key={message.id} message={message} isLastAssistant={message.role === "assistant" && index === messages.length - 1} copied={copiedId === message.id} onCopy={() => copyResponse(message)} onRegenerate={regenerate} />)}
+                ) : messages.map((message, index) => <ChatMessage key={message.id} message={message} isLastAssistant={message.role === "assistant" && index === messages.length - 1} copied={copiedId === message.id} escalated={!!escalatedIds[message.id]} canEscalate={me?.role !== "client"} onCopy={() => copyResponse(message)} onRegenerate={regenerate} onEscalate={async () => {
+                  const prevUser = messages[index - 1]?.role === "user" ? messages[index - 1].content : "Technical Question";
+                  try {
+                    await techQuestions.createQuestion.mutateAsync({
+                      askedBy: me.id,
+                      askedByName: me.full_name || me.email,
+                      title: prevUser.slice(0, 140),
+                      description: `Escalated from QUADE Assist:\n\n${message.content.slice(0, 1200)}`,
+                      isBlocking: true,
+                    });
+                    setEscalatedIds((prev) => ({ ...prev, [message.id]: true }));
+                    toast.success("Escalated to Technical Questions for PM / Team Lead review.");
+                  } catch (e) {
+                    toast.error(e.message || "Could not escalate question.");
+                  }
+                }} />)}
 
                 {pendingTurn?.question && <div className="flex justify-end"><div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 py-3 text-sm text-white">{pendingTurn.question}</div></div>}
                 {pendingTurn && <div className="flex items-start gap-2.5"><span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/15 text-blue-300"><Bot size={15} /></span>{streamedAnswer ? <div className="max-w-[90%] rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-3.5 py-3 text-sm text-slate-100"><MarkdownMessage content={streamedAnswer}/><span className="ml-1 inline-block h-3 w-1 animate-pulse bg-sky-300 align-middle" aria-label="Response is streaming"/></div> : <div className="flex items-center gap-1 rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-4 py-3" aria-label="QUADE Assist is thinking"><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.2s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300 [animation-delay:-0.1s]"/><span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300"/></div>}</div>}
@@ -296,16 +319,21 @@ export default function QUADEAssist({ me }) {
   );
 }
 
-function ChatMessage({ message, isLastAssistant, copied, onCopy, onRegenerate }) {
+function ChatMessage({ message, isLastAssistant, copied, escalated, canEscalate, onCopy, onRegenerate, onEscalate }) {
   if (message.role === "user") return <div className="flex justify-end"><div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 py-3 text-sm leading-relaxed text-white">{message.content}</div></div>;
   return (
     <div className="flex items-start gap-2.5">
       <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/15 text-blue-300"><Bot size={15}/></span>
       <div className="min-w-0 max-w-[90%] rounded-2xl rounded-tl-sm border border-slate-700 bg-[#111C32] px-3.5 py-3">
         <MarkdownMessage content={message.content}/>
-        <div className="mt-2 flex items-center gap-1 border-t border-slate-700/60 pt-2">
+        <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-slate-700/60 pt-2">
           <button type="button" onClick={onCopy} aria-label="Copy response" title="Copy response" className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 transition hover:bg-white/5 hover:text-white">{copied ? <Check size={12}/> : <Copy size={12}/>} {copied ? "Copied" : "Copy"}</button>
           {isLastAssistant && <button type="button" onClick={onRegenerate} aria-label="Regenerate response" title="Regenerate response" className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 transition hover:bg-white/5 hover:text-white"><LoaderCircle size={12}/>Regenerate</button>}
+          {canEscalate && (
+            <button type="button" disabled={escalated} onClick={onEscalate} className={`ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition ${escalated ? "text-emerald-300" : "text-amber-300 hover:bg-amber-500/10"}`}>
+              <HelpCircle size={12} /> {escalated ? "Escalated" : "Escalate to PM/TL"}
+            </button>
+          )}
         </div>
       </div>
     </div>

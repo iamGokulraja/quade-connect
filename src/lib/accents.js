@@ -13,9 +13,9 @@ export const ACCENTS = {
 
 // Sidebar colour by the last part of the page address, so one rule covers every role.
 const BY_PAGE = {
-  projects: "blue", portfolio: "violet", work: "blue", worklog: "violet", team: "cyan", "team-leads": "cyan", teams: "cyan",
+  projects: "blue", portfolio: "violet", analytics: "cyan", work: "blue", worklog: "violet", team: "cyan", "team-leads": "cyan", teams: "cyan",
   people: "pink", hierarchy: "cyan", leave: "emerald", attendance: "emerald", documents: "amber", chat: "cyan",
   spotlight: "pink", moments: "orange", kpi: "amber", "kpi-settings": "slate", "qc-reports": "orange", reviews: "orange",
-  reports: "violet", "formula-settings": "slate", overview: "blue", new: "emerald", files: "amber", messages: "cyan",
+  automation: "cyan", learning: "violet", reports: "violet", "formula-settings": "slate", overview: "blue", new: "emerald", files: "amber", messages: "cyan",
 };
 export const accentForPath = (to = "") => ACCENTS[BY_PAGE[to.split("/").filter(Boolean).pop()] || "blue"];

@@ -21,6 +21,9 @@ import {
   ClipboardList,
   PlusCircle,
   LifeBuoy,
+  BarChart3,
+  Cpu,
+  GraduationCap,
 } from "lucide-react";
 
 const item = (label, to, icon, extra = {}) => ({ label, to, icon, ...extra });
@@ -29,6 +32,7 @@ export const NAV = {
   admin: [
     { title: "Overview", items: [
       item("Overview Dashboard", "/admin", LayoutDashboard, { end: true }),
+      item("Executive Analytics", "/admin/analytics", BarChart3),
       item("Project Portfolio", "/admin/portfolio", ChartNoAxesCombined),
       item("Projects & Client Requests", "/admin/projects", FolderKanban),
     ] },
@@ -38,12 +42,14 @@ export const NAV = {
       item("Attendance & Leave", "/admin/leave", CalendarClock),
     ] },
     { title: "Quality & Performance", items: [
+      item("QC Automation", "/admin/qc-automation", Cpu),
       item("QC Grade Reports", "/admin/qc-reports", Medal),
       item("KPI Monitoring", "/admin/kpi", Trophy),
       item("KPI Settings", "/admin/kpi-settings", SlidersHorizontal),
     ] },
     { title: "Company", items: [
       item("Documents", "/admin/documents", FileText),
+      item("Learning Center", "/admin/learning", GraduationCap),
       item("Team Connect", "/admin/chat", MessageCircle, { badge: "chat" }),
       item("QUADE Spotlight", "/admin/spotlight", Newspaper),
       item("My Moments", "/admin/moments", Camera),
@@ -77,6 +83,7 @@ export const NAV = {
       item("Projects & Tasks", "/project-manager/projects", FolderKanban),
       item("Daily Worklog", "/project-manager/worklog", ClipboardList),
       item("Documents", "/project-manager/documents", FileText),
+      item("Learning Center", "/project-manager/learning", GraduationCap),
     ] },
     { title: "Me", items: [
       item("My Attendance", "/project-manager/attendance", Clock),
@@ -96,6 +103,7 @@ export const NAV = {
       item("Daily Worklog", "/team-lead/worklog", ClipboardList),
       item("My Team", "/team-lead/team", Users),
       item("Documents", "/team-lead/documents", FileText),
+      item("Learning Center", "/team-lead/learning", GraduationCap),
     ] },
     { title: "Me", items: [
       item("My Attendance", "/team-lead/attendance", Clock),
@@ -114,6 +122,7 @@ export const NAV = {
       item("My Work", "/employee/work", FolderKanban),
       item("Daily Worklog", "/employee/worklog", ClipboardList),
       item("Documents", "/employee/documents", FileText),
+      item("Learning Center", "/employee/learning", GraduationCap),
     ] },
     { title: "Me", items: [
       item("My Attendance", "/employee/attendance", Clock),
@@ -131,10 +140,12 @@ export const NAV = {
       item("QC Dashboard", "/qc", LayoutDashboard, { end: true }),
       item("My QC Projects", "/qc/projects", FolderKanban),
       item("QC Reviews", "/qc/reviews", ClipboardCheck),
+      item("QC Automation", "/qc/automation", Cpu),
       item("QC Reports", "/qc/reports", FileSpreadsheet),
       item("Formula Settings", "/qc/formula-settings", SlidersHorizontal),
     ] },
     { title: "Me & Company", items: [
+      item("Learning Center", "/qc/learning", GraduationCap),
       item("Documents", "/qc/documents", FileText),
       item("My Attendance", "/qc/attendance", Clock),
       item("Team Connect", "/qc/chat", MessageCircle, { badge: "chat" }),

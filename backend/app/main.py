@@ -28,16 +28,19 @@ from .assistant import (
     extract_document,
 )
 from .daily_quotes import get_quote_pool, quote_candidates
+from .qc_routes import router as qc_automation_router
 from .rules import ALLOWED_METHODS, bearer, path_allowed, response_headers, upstream_headers
 
 ASSISTANT_PAGES = {
     "admin": [
-        ("Overview Dashboard", "/admin"), ("Project Portfolio", "/admin/portfolio"),
-        ("Projects & Client Requests", "/admin/projects"), ("People", "/admin/people"),
-        ("Reporting Hierarchy", "/admin/hierarchy"), ("Attendance & Leave", "/admin/leave"),
+        ("Overview Dashboard", "/admin"), ("Executive Analytics", "/admin/analytics"),
+        ("Project Portfolio", "/admin/portfolio"), ("Projects & Client Requests", "/admin/projects"),
+        ("People", "/admin/people"), ("Reporting Hierarchy", "/admin/hierarchy"),
+        ("Attendance & Leave", "/admin/leave"), ("QC Automation", "/admin/qc-automation"),
         ("QC Grade Reports", "/admin/qc-reports"), ("KPI Monitoring", "/admin/kpi"),
-        ("Documents", "/admin/documents"), ("Team Connect", "/admin/chat"),
-        ("QUADE Spotlight", "/admin/spotlight"), ("My Moments", "/admin/moments"),
+        ("Documents", "/admin/documents"), ("Learning Center", "/admin/learning"),
+        ("Team Connect", "/admin/chat"), ("QUADE Spotlight", "/admin/spotlight"),
+        ("My Moments", "/admin/moments"),
     ],
     "hr": [
         ("Overview Dashboard", "/hr"), ("People & Onboarding", "/hr/people"),
@@ -50,6 +53,7 @@ ASSISTANT_PAGES = {
     "project_manager": [
         ("Overview Dashboard", "/project-manager"), ("Projects & Tasks", "/project-manager/projects"),
         ("Team Lead Worklogs", "/project-manager/worklog"), ("Documents", "/project-manager/documents"),
+        ("Learning Center", "/project-manager/learning"),
         ("My Attendance", "/project-manager/attendance"), ("Leave", "/project-manager/leave"),
         ("My KPI", "/project-manager/kpi"), ("Team Connect", "/project-manager/chat"),
         ("QUADE Spotlight", "/project-manager/spotlight"), ("My Moments", "/project-manager/moments"),
@@ -57,21 +61,23 @@ ASSISTANT_PAGES = {
     "team_lead": [
         ("Overview", "/team-lead"), ("Projects & Tasks", "/team-lead/projects"),
         ("Daily Worklog", "/team-lead/worklog"), ("My Team", "/team-lead/team"),
-        ("Documents", "/team-lead/documents"), ("My Attendance", "/team-lead/attendance"),
-        ("Leave", "/team-lead/leave"), ("My KPI", "/team-lead/kpi"),
-        ("Team Connect", "/team-lead/chat"), ("QUADE Spotlight", "/team-lead/spotlight"),
-        ("My Moments", "/team-lead/moments"),
+        ("Documents", "/team-lead/documents"), ("Learning Center", "/team-lead/learning"),
+        ("My Attendance", "/team-lead/attendance"), ("Leave", "/team-lead/leave"),
+        ("My KPI", "/team-lead/kpi"), ("Team Connect", "/team-lead/chat"),
+        ("QUADE Spotlight", "/team-lead/spotlight"), ("My Moments", "/team-lead/moments"),
     ],
     "employee": [
         ("Overview", "/employee"), ("My Work", "/employee/work"),
         ("Daily Worklog", "/employee/worklog"), ("Documents", "/employee/documents"),
+        ("Learning Center", "/employee/learning"),
         ("My Attendance", "/employee/attendance"), ("Leave", "/employee/leave"),
         ("My KPI", "/employee/kpi"), ("Team Connect", "/employee/chat"),
         ("QUADE Spotlight", "/employee/spotlight"), ("My Moments", "/employee/moments"),
     ],
     "qc": [
         ("QC Dashboard", "/qc"), ("My QC Projects", "/qc/projects"),
-        ("QC Reviews", "/qc/reviews"), ("QC Reports", "/qc/reports"),
+        ("QC Reviews", "/qc/reviews"), ("QC Automation", "/qc/automation"),
+        ("QC Reports", "/qc/reports"), ("Learning Center", "/qc/learning"),
         ("Documents", "/qc/documents"), ("My Attendance", "/qc/attendance"),
         ("Team Connect", "/qc/chat"), ("QUADE Spotlight", "/qc/spotlight"),
         ("My Moments", "/qc/moments"),
@@ -87,6 +93,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Range", "Content-Profile", "Preference-Applied"],
 )
+app.include_router(qc_automation_router)
 
 _client: httpx.AsyncClient | None = None
 _assistant_logger = logging.getLogger("quade.assistant")
