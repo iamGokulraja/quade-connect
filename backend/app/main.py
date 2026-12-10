@@ -988,6 +988,104 @@ async def engineering_project_work_orders(project_id: str, request: Request):
         raise HTTPException(status_code=503, detail="Engineering work orders could not be loaded.") from exc
 
 
+@app.get("/api/engineering/admin/summary")
+async def engineering_admin_summary(request: Request):
+    """Return aggregate engineering metrics for projects visible to an Admin in Supabase."""
+    if not config.ENGINEERING_DATABASE_URL or _engineering_pool is None:
+        raise HTTPException(status_code=503, detail="The engineering database is not connected yet.")
+    token = bearer(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in to view engineering metrics.")
+    try:
+        user_id = await _assistant_user_id(token)
+        profiles = await _assistant_rows(
+            "profiles", token,
+            params={"select": "role", "id": f"eq.{user_id}", "limit": "1"},
+            required=True,
+        )
+        role = str(profiles[0].get("role") or "").lower() if profiles else ""
+        if role != "admin":
+            raise HTTPException(status_code=403, detail="Admin access is required for company-wide engineering metrics.")
+
+        visible_projects = await _assistant_rows(
+            "projects", token,
+            params={"select": "id"},
+            required=True,
+        )
+        from uuid import UUID as _UUID
+        project_ids = []
+        for row in visible_projects:
+            try:
+                project_ids.append(_UUID(str(row.get("id"))))
+            except (TypeError, ValueError):
+                continue
+
+        today = _quote_date()
+        week_start = today - timedelta(days=6)
+        days = [week_start + timedelta(days=offset) for offset in range(7)]
+        empty_week = [{"date": day.isoformat(), "day": day.strftime("%a"), "hours": 0} for day in days]
+        if not project_ids:
+            return {
+                "linked_project_count": 0, "unlinked_project_count": 0,
+                "active_work_orders": 0, "pending_qc": 0, "total_hours": 0,
+                "weekly_hours": empty_week,
+            }
+
+        async with _engineering_pool.acquire() as conn:
+            links = await conn.fetch(
+                """select supabase_project_id, engineering_project_id
+                   from public.quade_supabase_project_links
+                   where supabase_project_id = any($1::uuid[])""",
+                project_ids,
+            )
+            engineering_ids = [row["engineering_project_id"] for row in links]
+            if not engineering_ids:
+                return {
+                    "linked_project_count": 0, "unlinked_project_count": len(project_ids),
+                    "active_work_orders": None, "pending_qc": None, "total_hours": None,
+                    "weekly_hours": None,
+                }
+
+            metrics = await conn.fetchrow(
+                """select
+                     count(*) filter (where lower(coalesce(status::text, '')) not in
+                       ('approved','qc approved','completed','complete','done','cancelled','canceled','archived','closed')) as active_work_orders,
+                     count(*) filter (where lower(coalesce(qc_status, 'pending')) not in
+                       ('approved','qc approved','completed','complete','done','cancelled','canceled','archived','closed')) as pending_qc
+                   from public.work_orders where project_id = any($1::uuid[])""",
+                engineering_ids,
+            )
+            hours_total = await conn.fetchval(
+                "select coalesce(sum(hours), 0) from public.time_logs where project_id = any($1::uuid[])",
+                engineering_ids,
+            )
+            hourly_rows = await conn.fetch(
+                """select work_date, coalesce(sum(hours), 0) as hours
+                   from public.time_logs
+                   where project_id = any($1::uuid[]) and work_date between $2 and $3
+                   group by work_date order by work_date""",
+                engineering_ids, week_start, today,
+            )
+
+        hours_by_date = {row["work_date"].isoformat(): float(row["hours"] or 0) for row in hourly_rows}
+        return {
+            "linked_project_count": len(links),
+            "unlinked_project_count": max(0, len(project_ids) - len(links)),
+            "active_work_orders": int(metrics["active_work_orders"] or 0),
+            "pending_qc": int(metrics["pending_qc"] or 0),
+            "total_hours": float(hours_total or 0),
+            "weekly_hours": [{"date": day.isoformat(), "day": day.strftime("%a"), "hours": hours_by_date.get(day.isoformat(), 0)} for day in days],
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _engineering_logger.warning(
+            "engineering_admin_summary.failed request_id=%s error_class=%s",
+            getattr(request.state, "request_id", "unknown"), type(exc).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Engineering dashboard metrics could not be loaded.") from exc
+
+
 @app.api_route("/api/{path:path}", methods=sorted(ALLOWED_METHODS))
 async def proxy(path: str, request: Request):
     if config.missing():

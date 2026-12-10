@@ -1,7 +1,9 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { ArrowRight, CheckCircle2, ClipboardList, Clock3, FolderKanban, RefreshCw } from "lucide-react";
 import { supabase } from "../../lib/supabaseClient";
+import { getEngineeringAdminSummary } from "../../lib/engineeringApi";
 
 const today = () => {
   const date = new Date();
@@ -25,10 +27,14 @@ function Dashboard() {
     absent: 0,
     late: 0,
     pendingLeaves: 0,
+    pendingQc: null,
+    totalHours: 0,
   });
 
   const [projects, setProjects] = useState([]);
   const [activities, setActivities] = useState([]);
+  const [engineeringSummary, setEngineeringSummary] = useState(null);
+  const [weeklyHours, setWeeklyHours] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -68,7 +74,7 @@ function Dashboard() {
 
         supabase
           .from("tasks")
-          .select("id, status, due_date"),
+          .select("id, status, due_date, actual_hours"),
 
         supabase
           .from("attendance")
@@ -140,6 +146,29 @@ function Dashboard() {
           task.status?.toLowerCase() !== "completed"
       ).length;
 
+      // Load optional sources without making the existing dashboard fail when
+      // table access or the separate engineering database is unavailable.
+      const dates = Array.from({ length: 7 }, (_, index) => {
+        const value = new Date(`${currentDate}T12:00:00`);
+        value.setDate(value.getDate() - (6 - index));
+        return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+      });
+      const [qcResult, worklogResult, engineeringResult] = await Promise.allSettled([
+        supabase.from("qc_pdfs").select("id, latest_status"),
+        supabase.from("task_worklogs").select("hours, log_date").gte("log_date", dates[0]).lte("log_date", dates[6]),
+        getEngineeringAdminSummary(),
+      ]);
+      const qcRows = qcResult.status === "fulfilled" && !qcResult.value.error ? qcResult.value.data || [] : null;
+      const logs = worklogResult.status === "fulfilled" && !worklogResult.value.error ? worklogResult.value.data || [] : [];
+      const engineering = engineeringResult.status === "fulfilled" ? engineeringResult.value : null;
+      setEngineeringSummary(engineering);
+      const byDate = new Map(dates.map((day) => [day, 0]));
+      logs.forEach((entry) => byDate.set(entry.log_date, (byDate.get(entry.log_date) || 0) + Number(entry.hours || 0)));
+      const fallbackWeekly = dates.map((day) => ({ date: day, day: new Date(`${day}T12:00:00`).toLocaleDateString(undefined, { weekday: "short" }), hours: byDate.get(day) || 0 }));
+      setWeeklyHours(engineering?.weekly_hours || fallbackWeekly);
+      const pendingQcStatuses = ["pending", "in_progress", "rework_submitted", "re_review"];
+      const pendingQc = qcRows?.filter((pdf) => pendingQcStatuses.includes(String(pdf.latest_status || "").toLowerCase())).length ?? null;
+
       setStats({
         employees: employeesResult.count || 0,
         activeEmployees: activeEmployeesResult.count || 0,
@@ -159,6 +188,8 @@ function Dashboard() {
           (item) => item.status === "late"
         ).length,
         pendingLeaves: leavesResult.count || 0,
+        pendingQc,
+        totalHours: taskData.reduce((sum, task) => sum + Number(task.actual_hours || 0), 0),
       });
 
       setProjects(projectData);
@@ -176,62 +207,10 @@ function Dashboard() {
   }, [fetchDashboard]);
 
   const cards = [
-    {
-      title: "Total Employees",
-      value: stats.employees,
-      detail: "Registered employees",
-      icon: "♙",
-      color: "blue",
-    },
-    {
-      title: "Active Employees",
-      value: stats.activeEmployees,
-      detail: "Currently active",
-      icon: "✓",
-      color: "emerald",
-    },
-    {
-      title: "Total Projects",
-      value: stats.totalProjects,
-      detail: "Projects in workspace",
-      icon: "▣",
-      color: "cyan",
-    },
-    {
-      title: "Ongoing Projects",
-      value: stats.ongoingProjects,
-      detail: "Currently in progress",
-      icon: "◷",
-      color: "indigo",
-    },
-    {
-      title: "Completed Projects",
-      value: stats.completedProjects,
-      detail: "Successfully completed",
-      icon: "✓",
-      color: "emerald",
-    },
-    {
-      title: "Delayed Projects",
-      value: stats.delayedProjects,
-      detail: "Past due date, not completed",
-      icon: "!",
-      color: "red",
-    },
-    {
-      title: "Pending Tasks",
-      value: stats.pendingTasks,
-      detail: "Tasks not completed",
-      icon: "▤",
-      color: "amber",
-    },
-    {
-      title: "Overdue Tasks",
-      value: stats.overdueTasks,
-      detail: "Tasks past their due date",
-      icon: "◷",
-      color: "red",
-    },
+    { title: "Total Projects", value: stats.totalProjects, detail: "Visible in your workspace", icon: FolderKanban, color: "cyan" },
+    { title: "Active Work Orders", value: engineeringSummary?.active_work_orders ?? "—", detail: engineeringSummary ? `${engineeringSummary.linked_project_count} linked · ${engineeringSummary.unlinked_project_count} unlinked` : "Engineering database not connected", icon: ClipboardList, color: "violet" },
+    { title: "Pending QC", value: stats.pendingQc ?? "—", detail: stats.pendingQc == null ? "QC records unavailable" : "Awaiting or under review", icon: CheckCircle2, color: "amber" },
+    { title: "Total Hours", value: engineeringSummary?.total_hours != null ? `${Number(engineeringSummary.total_hours).toFixed(1)}h` : `${stats.totalHours.toFixed(1)}h`, detail: engineeringSummary?.total_hours != null ? "Engineering time logged" : "Logged against QUADE tasks", icon: Clock3, color: "indigo" },
   ];
 
   const colorStyles = {
@@ -239,6 +218,7 @@ function Dashboard() {
     emerald: "border-emerald-500/20 bg-emerald-500/10 text-emerald-400",
     cyan: "border-cyan-500/20 bg-cyan-500/10 text-cyan-400",
     indigo: "border-indigo-500/20 bg-indigo-500/10 text-indigo-400",
+    violet: "border-violet-500/20 bg-violet-500/10 text-violet-400",
     red: "border-red-500/20 bg-red-500/10 text-red-400",
     amber: "border-amber-500/20 bg-amber-500/10 text-amber-400",
   };
@@ -264,33 +244,50 @@ function Dashboard() {
     return new Date(value).toLocaleDateString();
   };
 
+  const statusBreakdown = [
+    { label: "In progress", value: Math.max(0, stats.ongoingProjects - stats.delayedProjects), color: "#6366f1" },
+    { label: "Completed", value: stats.completedProjects, color: "#10b981" },
+    { label: "Delayed", value: stats.delayedProjects, color: "#f59e0b" },
+    { label: "Other", value: Math.max(0, stats.totalProjects - Math.max(0, stats.ongoingProjects - stats.delayedProjects) - stats.completedProjects - stats.delayedProjects), color: "#06b6d4" },
+  ];
+  let statusProgress = 0;
+  const donutStops = stats.totalProjects > 0
+    ? statusBreakdown.map((item) => {
+      const start = statusProgress;
+      statusProgress += (item.value / stats.totalProjects) * 100;
+      return `${item.color} ${start}% ${statusProgress}%`;
+    }).join(", ")
+    : "#334155 0% 100%";
+  const maxWeeklyHours = Math.max(1, ...weeklyHours.map((item) => Number(item.hours || 0)));
+
   return (
     <>
-      <main className="min-h-screen bg-[#0B1120] p-5 text-slate-100 md:p-8">
+      <main className="min-h-screen bg-[#0B1120] p-4 text-slate-100 sm:p-5 md:p-8">
 
         {/* Header */}
         <header className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
-            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.25em] text-blue-400">
-              Workspace Administration
+            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
+              Workspace Administration · Admin
             </p>
 
-            <h1 className="text-3xl font-bold text-white md:text-4xl">
-              QUADE Connect
+            <h1 className="text-2xl font-bold text-white md:text-3xl">
+              Executive Operations Overview
             </h1>
 
             <p className="mt-2 text-sm text-slate-400">
-              Organisation overview and business activity.
+              Live project, work-order, quality, and delivery indicators.
             </p>
           </div>
 
-          <button
-            onClick={fetchDashboard}
-            disabled={loading}
-            className="rounded-xl border border-slate-700 bg-[#17243D] px-5 py-3 text-sm text-slate-300 hover:border-blue-500 hover:text-blue-400 disabled:opacity-50"
-          >
-            {loading ? "Refreshing..." : "↻ Refresh Dashboard"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={fetchDashboard} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-[#111C32] px-4 py-2.5 text-sm font-medium text-slate-300 transition hover:border-blue-500/50 hover:text-white disabled:opacity-50">
+              <RefreshCw size={15} className={loading ? "animate-spin" : ""} /> {loading ? "Refreshing…" : "Refresh"}
+            </button>
+            <Link to="/admin/projects" className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-500">
+              <FolderKanban size={15} /> Projects &amp; Requests <ArrowRight size={15} />
+            </Link>
+          </div>
         </header>
 
         {error && (
@@ -304,15 +301,15 @@ function Dashboard() {
           {cards.map((card) => (
             <div
               key={card.title}
-              className="rounded-2xl border border-slate-700/70 bg-gradient-to-br from-[#172B4D] to-[#111C32] p-5 shadow-lg transition hover:-translate-y-1 hover:border-blue-500/40"
+              className="rounded-xl border border-slate-700/70 bg-[#111827] p-5 shadow-sm transition duration-200 hover:-translate-y-0.5 hover:border-blue-500/40"
             >
               <div className="flex items-center justify-between">
                 <p className="text-sm text-slate-400">{card.title}</p>
 
                 <span
-                  className={`grid h-10 w-10 place-items-center rounded-xl border text-lg ${colorStyles[card.color]}`}
+                  className={`grid h-10 w-10 place-items-center rounded-xl border ${colorStyles[card.color]}`}
                 >
-                  {card.icon}
+                  <card.icon size={18} aria-hidden="true" />
                 </span>
               </div>
 
@@ -325,6 +322,53 @@ function Dashboard() {
               </p>
             </div>
           ))}
+        </section>
+
+        <section className="mt-5 grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <article className="rounded-xl border border-slate-700/70 bg-[#111827] p-5">
+            <div className="mb-5">
+              <h2 className="text-base font-semibold text-white">Project Status Breakdown</h2>
+              <p className="mt-1 text-xs text-slate-400">Current status across projects visible to your account.</p>
+            </div>
+            {loading ? <div className="h-56 animate-pulse rounded-lg bg-slate-800/50" /> : stats.totalProjects === 0 ? (
+              <div className="grid h-56 place-items-center text-sm text-slate-500">No project status records yet.</div>
+            ) : (
+              <div className="grid min-h-56 items-center gap-6 sm:grid-cols-[minmax(180px,1fr)_minmax(160px,1fr)]">
+                <div className="mx-auto grid h-44 w-44 place-items-center rounded-full" role="img" aria-label={statusBreakdown.map((item) => `${item.label}: ${item.value}`).join(", ")} style={{ background: `conic-gradient(${donutStops})` }}>
+                  <div className="grid h-24 w-24 place-items-center rounded-full border border-slate-700 bg-[#111827] text-center"><span><strong className="block text-2xl text-white">{stats.totalProjects}</strong><span className="text-[10px] text-slate-500">projects</span></span></div>
+                </div>
+                <ul className="space-y-3">
+                  {statusBreakdown.map((item) => <li key={item.label} className="flex items-center justify-between gap-3 text-sm"><span className="flex items-center gap-2 text-slate-400"><span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: item.color }} />{item.label}</span><strong className="text-slate-200">{item.value}</strong></li>)}
+                </ul>
+              </div>
+            )}
+          </article>
+
+          <article className="rounded-xl border border-slate-700/70 bg-[#111827] p-5">
+            <div className="mb-5 flex flex-wrap items-start justify-between gap-2">
+              <div><h2 className="text-base font-semibold text-white">Weekly Hours Logged</h2><p className="mt-1 text-xs text-slate-400">Hours recorded over the last 7 days.</p></div>
+              <span className="rounded-md border border-indigo-500/20 bg-indigo-500/10 px-2 py-1 text-[10px] font-medium text-indigo-300">{engineeringSummary?.weekly_hours ? "Engineering" : "QUADE task logs"}</span>
+            </div>
+            {weeklyHours.length === 0 || weeklyHours.every((item) => !Number(item.hours || 0)) ? <div className="grid h-56 place-items-center text-sm text-slate-500">No hours logged this week.</div> : (
+              <div className="flex h-56 items-end gap-2 border-b border-l border-slate-700/70 px-2 pb-0 pt-4 sm:gap-4" role="img" aria-label="Bar chart of hours logged for each of the last seven days">
+                {weeklyHours.map((item) => {
+                  const value = Number(item.hours || 0);
+                  const height = value ? Math.max((value / maxWeeklyHours) * 100, 4) : 0;
+                  return <div key={item.date || item.day} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-2" title={`${item.day}: ${value.toFixed(1)} hours`}><div className="flex w-full flex-1 items-end"><div className="mx-auto w-full max-w-12 rounded-t-md bg-indigo-500 transition-[height] duration-500" style={{ height: `${height}%` }} /></div><span className="mb-2 text-[10px] text-slate-500 sm:text-xs">{item.day}</span></div>;
+                })}
+              </div>
+            )}
+            {engineeringSummary?.unlinked_project_count > 0 && <p className="mt-3 text-xs text-amber-300">Hours include linked projects only. {engineeringSummary.unlinked_project_count} project(s) still need mapping.</p>}
+          </article>
+        </section>
+
+        <section className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[
+            { label: "Team members", value: stats.employees, icon: Users, tone: "text-blue-300" },
+            { label: "Active members", value: stats.activeEmployees, icon: CheckCircle2, tone: "text-emerald-300" },
+            { label: "Open tasks", value: stats.pendingTasks, icon: ClipboardList, tone: "text-amber-300" },
+            { label: "Overdue tasks", value: stats.overdueTasks, icon: Clock3, tone: "text-rose-300" },
+          ].map((item) => <div key={item.label} className="flex items-center gap-3 rounded-xl border border-slate-700/60 bg-[#0F192B] px-4 py-3"><item.icon size={17} className={item.tone} /><div><p className="text-[11px] text-slate-500">{item.label}</p><p className="mt-0.5 text-lg font-semibold text-slate-100">{loading ? "…" : item.value}</p></div></div>)}
         </section>
 
         {/* Attendance and Leave */}
@@ -378,51 +422,6 @@ function Dashboard() {
             <p className="mt-2 text-xs text-slate-500">
               Pending requests across the organisation
             </p>
-          </div>
-        </section>
-
-        {/* Project Status Overview */}
-        <section className="mt-7 rounded-2xl border border-slate-700/70 bg-[#111C32] p-6">
-          <div className="mb-6">
-            <h2 className="text-lg font-semibold text-white">
-              Project Status Overview
-            </h2>
-            <p className="mt-1 text-xs text-slate-400">
-              Current distribution of organisation projects
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-            {[
-              { label: "Total", value: stats.totalProjects, color: "bg-blue-500" },
-              { label: "Ongoing", value: stats.ongoingProjects, color: "bg-cyan-500" },
-              { label: "Completed", value: stats.completedProjects, color: "bg-emerald-500" },
-              { label: "Delayed", value: stats.delayedProjects, color: "bg-red-500" },
-            ].map((item) => {
-              const percentage = stats.totalProjects
-                ? (item.value / stats.totalProjects) * 100
-                : 0;
-
-              return (
-                <div key={item.label} className="rounded-xl bg-[#17243D] p-4">
-                  <div className="flex items-center gap-2">
-                    <span className={`h-2.5 w-2.5 rounded-full ${item.color}`} />
-                    <span className="text-sm text-slate-400">{item.label}</span>
-                  </div>
-
-                  <p className="mt-4 text-2xl font-bold text-white">
-                    {loading ? "..." : item.value}
-                  </p>
-
-                  <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-slate-700">
-                    <div
-                      className={`h-full rounded-full ${item.color}`}
-                      style={{ width: `${percentage}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
           </div>
         </section>
 
