@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, CalendarDays, Check, CheckCircle2, Clock3, FileText, FolderKanban, Paperclip, Pencil, Plus, Search, Send, Trash2, Upload, UserRound, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarDays, Check, CheckCircle2, Clock3, FileText, FolderKanban, Paperclip, Pencil, Plus, Search, Send, Trash2, UserRound, X } from "lucide-react";
 
 import { supabase } from "../../lib/supabaseClient";
 import { fmtDate } from "../../lib/utils";
@@ -14,6 +14,12 @@ import { CLIENT_PROJECT_FILE_MAX_BYTES, uploadClientProjectFiles } from "../../l
 import toast from "../../lib/toast";
 
 const EMPTY = { name: "", description: "", priority: "medium", start_date: "", due_date: "" };
+const PROJECT_FILE_SLOTS = [
+  { id: "architecture", label: "1. Architecture PDF", description: "Master plans and elevations for project review", accept: ".pdf,application/pdf", mandatory: true },
+  { id: "cad", label: "2. CAD File", description: "AutoCAD drawings or fabrication cut sheets", accept: ".dwg,.dxf,.cad,.pdf", mandatory: false },
+  { id: "pmwb", label: "3. PMWB Excel", description: "Project workbook and room or block schedule", accept: ".xlsx,.xls,.csv", mandatory: true },
+  { id: "cta", label: "4. CTA PDF", description: "Contract technical attachment or compliance sheet", accept: ".pdf,application/pdf", mandatory: true },
+];
 
 // Client dashboard: your projects at a glance, with create / edit / delete.
 export default function Projects({ startNew = false }) {
@@ -28,7 +34,7 @@ export default function Projects({ startNew = false }) {
   const [modal, setModal] = useState(null); // null | "new" | project being edited
   const [form, setForm] = useState(EMPTY);
   const [submissionStep, setSubmissionStep] = useState(1);
-  const [selectedFiles, setSelectedFiles] = useState([]);
+  const [selectedFiles, setSelectedFiles] = useState({});
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
 
@@ -73,7 +79,7 @@ export default function Projects({ startNew = false }) {
   const shown = projects.filter((p) => (filter === "all" || p.status === filter) && (!search.trim() || p.name.toLowerCase().includes(search.trim().toLowerCase())));
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
 
-  const openNew = () => { setForm(EMPTY); setError(""); setSubmissionStep(1); setSelectedFiles([]); setModal("new"); };
+  const openNew = () => { setForm(EMPTY); setError(""); setSubmissionStep(1); setSelectedFiles({}); setModal("new"); };
   useEffect(() => { if (startNew) openNew(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const openEdit = (p) => {
     setForm({ name: p.name || "", description: p.description || "", priority: p.priority || "medium", start_date: p.start_date || "", due_date: p.due_date || "" });
@@ -94,13 +100,14 @@ export default function Projects({ startNew = false }) {
           .insert({ ...values, status: "submitted", created_by: user.id }).select("id").single();
         if (createError) throw createError;
         let fileUploadError = null;
-        if (selectedFiles.length) {
-          try { await uploadClientProjectFiles(created.id, user.id, selectedFiles); }
+        const attachments = Object.values(selectedFiles).filter(Boolean);
+        if (attachments.length) {
+          try { await uploadClientProjectFiles(created.id, user.id, attachments); }
           catch (uploadError) { fileUploadError = uploadError; }
         }
         setModal(null);
         setForm(EMPTY);
-        setSelectedFiles([]);
+        setSelectedFiles({});
         setSubmissionStep(1);
         await load();
         toast.success("Project request submitted for review.");
@@ -129,13 +136,18 @@ export default function Projects({ startNew = false }) {
     setSubmissionStep(2);
   };
 
-  const addFiles = (files) => {
-    const chosen = [...files];
-    const tooLarge = chosen.find((file) => file.size > CLIENT_PROJECT_FILE_MAX_BYTES);
-    if (tooLarge) return setError(`${tooLarge.name} is larger than the 25 MB limit.`);
+  const addSlotFile = (slot, file) => {
+    if (!file) return;
+    if (file.size > CLIENT_PROJECT_FILE_MAX_BYTES) return setError(`${file.name} is larger than the 25 MB limit.`);
+    const extension = file.name.split(".").pop()?.toLowerCase();
+    const allowed = slot.accept.split(",").map((type) => type.replace(/^./, "").toLowerCase()).filter((type) => !type.includes("/"));
+    if (!allowed.includes(extension)) return setError(`${file.name} is not a supported file for ${slot.label}.`);
     setError("");
-    setSelectedFiles((current) => [...current, ...chosen.filter((file) => !current.some((existing) => existing.name === file.name && existing.size === file.size))]);
+    setSelectedFiles((current) => ({ ...current, [slot.id]: file }));
   };
+
+  const hasRequiredFiles = PROJECT_FILE_SLOTS.filter((slot) => slot.mandatory).every((slot) => selectedFiles[slot.id]);
+  const selectedFileCount = Object.values(selectedFiles).filter(Boolean).length;
 
   const remove = async (p) => {
     if (!window.confirm(`Delete "${p.name}"? If it was accepted, its boards, tasks and team assignments are deleted too.`)) return;
@@ -230,7 +242,7 @@ export default function Projects({ startNew = false }) {
               <button type="button" className={btnGhost} disabled={saving} onClick={() => setModal(null)}>Cancel</button>
             </div>
             {submissionStep < 3
-              ? <button type="button" className={btnPrimary} onClick={() => submissionStep === 1 ? setSubmissionStep(2) : continueToReview()}><span>{submissionStep === 1 ? "Continue to details" : "Review request"}</span><ArrowRight size={15} /></button>
+              ? <button type="button" className={btnPrimary} disabled={submissionStep === 1 && !hasRequiredFiles} onClick={() => submissionStep === 1 ? setSubmissionStep(2) : continueToReview()}><span>{submissionStep === 1 ? "Continue to details" : "Review request"}</span><ArrowRight size={15} /></button>
               : <button type="button" className={btnPrimary} disabled={saving} onClick={save}>{saving ? "Submitting…" : <><CheckCircle2 size={16} /> Submit project</>}</button>}
           </> : <><button type="button" className={btnGhost} disabled={saving} onClick={() => setModal(null)}>Cancel</button><button type="button" className={btnPrimary} disabled={saving} onClick={save}>{saving ? "Saving..." : "Save changes"}</button></>}>
           <ErrorBox error={error} />
@@ -262,17 +274,24 @@ export default function Projects({ startNew = false }) {
             </div>
           </> : null}
 
-          {modal === "new" && submissionStep === 1 && <section className="space-y-4" aria-label="Attach project files">
-            <div><h3 className="font-semibold text-white">Add project documents</h3><p className="mt-1 text-sm text-slate-400">Attach plans, drawings, schedules, or reference files. Files are optional and can also be added later from My Projects.</p></div>
-            <label onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files || []); }} className="flex min-h-44 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-600 bg-[#0D172A] px-5 py-7 text-center transition hover:border-blue-400/70 hover:bg-blue-500/[0.04]">
-              <span className="grid h-12 w-12 place-items-center rounded-2xl bg-blue-500/10 text-blue-300"><Upload size={22} /></span>
-              <span className="mt-3 text-sm font-semibold text-slate-100">Choose files or drop them here</span>
-              <span className="mt-1 text-xs text-slate-500">PDF, CAD, Office documents, and images · up to 25 MB per file</span>
-              <input className="sr-only" type="file" multiple accept=".pdf,.dwg,.dxf,.cad,.xlsx,.xls,.csv,.doc,.docx,.png,.jpg,.jpeg" onChange={(event) => { addFiles(event.target.files || []); event.target.value = ""; }} aria-label="Choose project files" />
-            </label>
-            {selectedFiles.length > 0 ? <ul className="divide-y divide-slate-700/60 rounded-xl border border-slate-700/70 bg-[#0D172A]">
-              {selectedFiles.map((file, index) => <li key={`${file.name}-${file.size}-${index}`} className="flex min-w-0 items-center gap-3 px-3 py-2.5"><FileText size={16} className="shrink-0 text-sky-300" /><span className="min-w-0 flex-1"><span className="block truncate text-sm text-slate-200">{file.name}</span><span className="text-[11px] text-slate-500">{file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / 1024 / 1024).toFixed(1)} MB`}</span></span><button type="button" onClick={() => setSelectedFiles((files) => files.filter((_, fileIndex) => fileIndex !== index))} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white" aria-label={`Remove ${file.name}`}><X size={15} /></button></li>)}
-            </ul> : <div className="flex items-center gap-2 text-xs text-slate-500"><Paperclip size={14} /> No files selected yet.</div>}
+          {modal === "new" && submissionStep === 1 && <section className="space-y-3" aria-label="Upload project documents">
+            <div className="flex items-start gap-3 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.08] p-3 text-xs text-slate-300">
+              <Paperclip size={17} className="mt-0.5 shrink-0 text-indigo-300" />
+              <div className="min-w-0 flex-1"><p className="font-medium text-slate-100">Add the documents for your project. You’ll enter the project details in the next step.</p><p className="mt-1 text-slate-400"><span className="text-rose-300">Architecture PDF, PMWB Excel and CTA PDF are required.</span> CAD is optional. Maximum 25 MB per file.</p></div>
+            </div>
+            {PROJECT_FILE_SLOTS.map((slot) => {
+              const file = selectedFiles[slot.id];
+              return <div key={slot.id} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addSlotFile(slot, event.dataTransfer.files?.[0]); }} className={`rounded-xl border p-3 transition-colors ${file ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-slate-700/80 bg-[#0D172A] hover:border-slate-600"}`}>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 items-start gap-3"><span className={`mt-0.5 shrink-0 ${slot.id === "pmwb" ? "text-emerald-300" : slot.id === "cad" ? "text-amber-300" : "text-indigo-300"}`}><FileText size={18} /></span><div className="min-w-0"><p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-100">{slot.label}{slot.mandatory ? <span className="text-rose-300" aria-label="Required">*</span> : <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">Optional</span>}</p><p className="mt-0.5 text-xs text-slate-400">{slot.description} · {slot.accept.split(",").filter((type) => !type.includes("/")).join(", ")}</p>{file && <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-emerald-300"><CheckCircle2 size={13} className="shrink-0" /><span className="truncate">{file.name}</span><span className="shrink-0 text-slate-500">{file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / 1024 / 1024).toFixed(1)} MB`}</span></p>}</div></div>
+                  <div className="flex shrink-0 items-center gap-2 sm:justify-end">
+                    {file && <button type="button" onClick={() => setSelectedFiles((current) => ({ ...current, [slot.id]: null }))} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white" aria-label={`Remove ${file.name}`}><X size={15} /></button>}
+                    <label className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 transition hover:border-indigo-400/50 hover:bg-slate-700">{file ? "Change file" : "Select / Drop file"}<input type="file" accept={slot.accept} className="sr-only" onChange={(event) => { addSlotFile(slot, event.target.files?.[0]); event.target.value = ""; }} aria-label={`Select ${slot.label}`} /></label>
+                  </div>
+                </div>
+              </div>;
+            })}
+            <p className="text-[11px] text-slate-500">Files are attached to this request in your private project storage. Project details are entered manually in the next step.</p>
           </section>}
 
           {modal === "new" && submissionStep === 3 && <section className="space-y-4" aria-label="Review project submission">
@@ -281,7 +300,7 @@ export default function Projects({ startNew = false }) {
               <dl className="mt-4 grid gap-4 sm:grid-cols-3"><ReviewValue label="Priority" value={form.priority} /><ReviewValue label="Start date" value={form.start_date ? fmtDate(form.start_date) : "Not specified"} /><ReviewValue label="Target due date" value={form.due_date ? fmtDate(form.due_date) : "Not specified"} /></dl>
               <div className="mt-4"><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Project description</p><p className="mt-1 whitespace-pre-wrap text-sm text-slate-300">{form.description || "No description provided."}</p></div>
             </div>
-            <div className="rounded-xl border border-slate-700/70 bg-[#0D172A]/70 p-4"><div className="flex items-center gap-2 text-sm font-semibold text-slate-200"><Paperclip size={15} className="text-sky-300" /> Attachments <span className="text-xs font-normal text-slate-500">({selectedFiles.length})</span></div>{selectedFiles.length ? <ul className="mt-2 space-y-1.5">{selectedFiles.map((file, index) => <li key={`${file.name}-${file.size}-${index}`} className="truncate text-xs text-slate-300">{file.name}</li>)}</ul> : <p className="mt-2 text-xs text-slate-500">No attachments. You can add files later from My Projects.</p>}</div>
+            <div className="rounded-xl border border-slate-700/70 bg-[#0D172A]/70 p-4"><div className="flex items-center gap-2 text-sm font-semibold text-slate-200"><Paperclip size={15} className="text-sky-300" /> Attachments <span className="text-xs font-normal text-slate-500">({selectedFileCount})</span></div><ul className="mt-2 space-y-1.5">{PROJECT_FILE_SLOTS.filter((slot) => slot.mandatory || selectedFiles[slot.id]).map((slot) => <li key={slot.id} className="flex min-w-0 items-center gap-2 text-xs"><span className="shrink-0 text-slate-500">{slot.label.replace(/^\d+\. /, "")}</span><span className="min-w-0 truncate text-slate-300">{selectedFiles[slot.id]?.name || "Required · missing"}</span></li>)}</ul></div>
             <p className="text-xs text-slate-500">Submitting sends this request to the QUADE team for review.</p>
           </section>}
         </Modal>
