@@ -3,10 +3,9 @@ import { Download, FileText, LoaderCircle, Paperclip, Upload } from "lucide-reac
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { supabase } from "../../lib/supabaseClient";
+import { CLIENT_PROJECT_FILES_BUCKET, uploadClientProjectFiles } from "../../lib/clientProjectFiles";
 import toast from "../../lib/toast";
 
-const BUCKET = "client-project-files";
-const MAX_BYTES = 25 * 1024 * 1024;
 const prettySize = (bytes = 0) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 export default function ClientRequestFiles({ requestId }) {
@@ -25,26 +24,11 @@ export default function ClientRequestFiles({ requestId }) {
     const chosen = [...(event.target.files || [])];
     event.target.value = "";
     if (!chosen.length) return;
-    const tooLarge = chosen.find((file) => file.size > MAX_BYTES);
-    if (tooLarge) return toast.error(`${tooLarge.name} is larger than the 25 MB limit.`);
     setUploading(true);
     try {
       const { data: { user }, error: authError } = await supabase.auth.getUser();
       if (authError || !user) throw new Error("Please sign in again before uploading.");
-      for (const file of chosen) {
-        const safeName = file.name.replace(/[^\w.() -]/g, "_").slice(-120);
-        const path = `${user.id}/${requestId}/${crypto.randomUUID()}-${safeName}`;
-        const { error: storageError } = await supabase.storage.from(BUCKET).upload(path, file, { contentType: file.type || "application/octet-stream", upsert: false });
-        if (storageError) throw storageError;
-        const { error: rowError } = await supabase.from("client_project_request_files").insert({
-          request_id: requestId, client_id: user.id, file_name: file.name, storage_path: path,
-          content_type: file.type || null, size_bytes: file.size,
-        });
-        if (rowError) {
-          await supabase.storage.from(BUCKET).remove([path]);
-          throw rowError;
-        }
-      }
+      await uploadClientProjectFiles(requestId, user.id, chosen);
       await queryClient.invalidateQueries({ queryKey: ["client-request-files", requestId] });
       toast.success(chosen.length === 1 ? "File uploaded to the project." : `${chosen.length} files uploaded to the project.`);
     } catch (error) {
@@ -55,7 +39,7 @@ export default function ClientRequestFiles({ requestId }) {
   };
 
   const download = async (file) => {
-    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(file.storage_path, 60);
+    const { data, error } = await supabase.storage.from(CLIENT_PROJECT_FILES_BUCKET).createSignedUrl(file.storage_path, 60);
     if (error) return toast.error(error.message || "Could not open this file.");
     window.open(data.signedUrl, "_blank", "noopener,noreferrer");
   };

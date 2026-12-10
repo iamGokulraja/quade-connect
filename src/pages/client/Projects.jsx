@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { CalendarDays, Check, CheckCircle2, Clock3, FolderKanban, Pencil, Plus, Search, Send, Trash2, UserRound } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarDays, Check, CheckCircle2, Clock3, FileText, FolderKanban, Paperclip, Pencil, Plus, Search, Send, Trash2, Upload, UserRound, X } from "lucide-react";
 
 import { supabase } from "../../lib/supabaseClient";
 import { fmtDate } from "../../lib/utils";
@@ -10,6 +10,8 @@ import { dueText, daysUntil, overviewById, useClientOverview, useClientRequests 
 import { Badge, ErrorBox, Field, Loading, Modal, Page, Priority, btnGhost, btnPrimary, inputCls } from "../../components/ui";
 import ProjectDeliveries from "../../components/project/ProjectDeliveries";
 import ClientRequestFiles from "../../components/client/ClientRequestFiles";
+import { CLIENT_PROJECT_FILE_MAX_BYTES, uploadClientProjectFiles } from "../../lib/clientProjectFiles";
+import toast from "../../lib/toast";
 
 const EMPTY = { name: "", description: "", priority: "medium", start_date: "", due_date: "" };
 
@@ -25,6 +27,8 @@ export default function Projects({ startNew = false }) {
   const [error, setError] = useState("");
   const [modal, setModal] = useState(null); // null | "new" | project being edited
   const [form, setForm] = useState(EMPTY);
+  const [submissionStep, setSubmissionStep] = useState(1);
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
 
@@ -69,7 +73,7 @@ export default function Projects({ startNew = false }) {
   const shown = projects.filter((p) => (filter === "all" || p.status === filter) && (!search.trim() || p.name.toLowerCase().includes(search.trim().toLowerCase())));
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
 
-  const openNew = () => { setForm(EMPTY); setError(""); setModal("new"); };
+  const openNew = () => { setForm(EMPTY); setError(""); setSubmissionStep(1); setSelectedFiles([]); setModal("new"); };
   useEffect(() => { if (startNew) openNew(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const openEdit = (p) => {
     setForm({ name: p.name || "", description: p.description || "", priority: p.priority || "medium", start_date: p.start_date || "", due_date: p.due_date || "" });
@@ -81,16 +85,56 @@ export default function Projects({ startNew = false }) {
     if (!form.name.trim()) return setError("Please enter a project name.");
     if (form.start_date && form.due_date && form.due_date < form.start_date) return setError("Due date cannot be before the start date.");
     setSaving(true);
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) { setSaving(false); return setError("Please log in again."); }
-    const values = { name: form.name.trim(), description: form.description.trim(), priority: form.priority, start_date: form.start_date || null, due_date: form.due_date || null };
-    const { error: err } = modal === "new"
-      ? await supabase.from("client_project_requests").insert({ ...values, status: "submitted", created_by: user.id })
-      : await supabase.from("client_project_requests").update(values).eq("id", modal.id);
-    setSaving(false);
-    if (err) return setError(err.message);
-    setModal(null);
-    load();
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError || !user) throw new Error("Please log in again.");
+      const values = { name: form.name.trim(), description: form.description.trim(), priority: form.priority, start_date: form.start_date || null, due_date: form.due_date || null };
+      if (modal === "new") {
+        const { data: created, error: createError } = await supabase.from("client_project_requests")
+          .insert({ ...values, status: "submitted", created_by: user.id }).select("id").single();
+        if (createError) throw createError;
+        let fileUploadError = null;
+        if (selectedFiles.length) {
+          try { await uploadClientProjectFiles(created.id, user.id, selectedFiles); }
+          catch (uploadError) { fileUploadError = uploadError; }
+        }
+        setModal(null);
+        setForm(EMPTY);
+        setSelectedFiles([]);
+        setSubmissionStep(1);
+        await load();
+        toast.success("Project request submitted for review.");
+        if (fileUploadError) {
+          const uploaded = fileUploadError.uploadedCount || 0;
+          toast.error(`Request was submitted, but ${uploaded ? `${uploaded} file(s) uploaded; ` : ""}some files could not be uploaded. Add the remaining files from My Projects.`);
+        }
+        return;
+      }
+      const { error: updateError } = await supabase.from("client_project_requests").update(values).eq("id", modal.id);
+      if (updateError) throw updateError;
+      setModal(null);
+      await load();
+      toast.success("Project request updated.");
+    } catch (saveError) {
+      setError(saveError.message || "Could not save this project request.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const continueToReview = () => {
+    setError("");
+    if (!form.name.trim()) return setError("Please enter a project name.");
+    if (form.start_date && form.due_date && form.due_date < form.start_date) return setError("Due date cannot be before the start date.");
+    setSubmissionStep(2);
+  };
+
+  const addFiles = (files) => {
+    const chosen = [...files];
+    const tooLarge = chosen.find((file) => file.size > CLIENT_PROJECT_FILE_MAX_BYTES);
+    if (tooLarge) return setError(`${tooLarge.name} is larger than the 25 MB limit.`);
+    setError("");
+    setSelectedFiles((current) => [...current, ...chosen.filter((file) => !current.some((existing) => existing.name === file.name && existing.size === file.size))]);
   };
 
   const remove = async (p) => {
@@ -179,20 +223,67 @@ export default function Projects({ startNew = false }) {
       )}
 
       {modal && (
-        <Modal title={modal === "new" ? "Submit a new project" : "Edit project"} subtitle={modal === "new" ? "Our team reviews every submission." : "Changes are shared with the team working on it."} onClose={() => setModal(null)}
-          footer={<><button className={btnGhost} onClick={() => setModal(null)}>Cancel</button><button className={btnPrimary} disabled={saving} onClick={save}>{saving ? "Saving..." : modal === "new" ? "Submit project" : "Save changes"}</button></>}>
+        <Modal wide={modal === "new"} title={modal === "new" ? "Submit a new project" : "Edit project"} subtitle={modal === "new" ? "Share the project details and files our team needs to review your request." : "Changes are shared with the team working on it."} onClose={() => !saving && setModal(null)}
+          footer={modal === "new" ? <>
+            <div className="mr-auto flex gap-2">
+              {submissionStep > 1 && <button type="button" className={btnGhost} disabled={saving} onClick={() => { setError(""); setSubmissionStep((step) => step - 1); }}><ArrowLeft size={15} /> Back</button>}
+              <button type="button" className={btnGhost} disabled={saving} onClick={() => setModal(null)}>Cancel</button>
+            </div>
+            {submissionStep < 3
+              ? <button type="button" className={btnPrimary} onClick={() => submissionStep === 1 ? setSubmissionStep(2) : continueToReview()}><span>{submissionStep === 1 ? "Continue to details" : "Review request"}</span><ArrowRight size={15} /></button>
+              : <button type="button" className={btnPrimary} disabled={saving} onClick={save}>{saving ? "Submitting…" : <><CheckCircle2 size={16} /> Submit project</>}</button>}
+          </> : <><button type="button" className={btnGhost} disabled={saving} onClick={() => setModal(null)}>Cancel</button><button type="button" className={btnPrimary} disabled={saving} onClick={save}>{saving ? "Saving..." : "Save changes"}</button></>}>
           <ErrorBox error={error} />
-          <Field label="Project name"><input autoFocus className={inputCls} value={form.name} onChange={set("name")} placeholder="e.g. Customer portal redesign" /></Field>
-          <Field label="Description"><textarea rows={4} className={inputCls} value={form.description} onChange={set("description")} placeholder="What do you need built, and why?" /></Field>
-          <div className="grid gap-4 sm:grid-cols-3">
-            <Field label="Priority">
-              <select className={inputCls} value={form.priority} onChange={set("priority")}>
-                <option value="low">Low</option><option value="medium">Normal</option><option value="high">High</option><option value="urgent">Urgent</option>
-              </select>
-            </Field>
-            <Field label="Start date"><input type="date" className={inputCls} value={form.start_date} onChange={set("start_date")} /></Field>
-            <Field label="Due date"><input type="date" className={inputCls} value={form.due_date} onChange={set("due_date")} /></Field>
-          </div>
+          {modal === "new" && <ol className="grid grid-cols-3 gap-2" aria-label="Project submission steps">
+            {["Upload files", "Project details", "Review & submit"].map((label, index) => {
+              const number = index + 1;
+              const active = submissionStep === number;
+              const complete = submissionStep > number;
+              return <li key={label} aria-current={active ? "step" : undefined} className={`flex min-w-0 items-center gap-2 rounded-xl border px-2.5 py-2 text-xs sm:px-3 ${active ? "border-blue-500/50 bg-blue-500/10 text-white" : complete ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-200" : "border-slate-700 bg-[#0D172A] text-slate-500"}`}>
+                <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[10px] font-bold ${active ? "bg-blue-500 text-white" : complete ? "bg-emerald-500 text-white" : "bg-slate-800 text-slate-400"}`}>{complete ? <Check size={13} /> : number}</span>
+                <span className="truncate">{label}</span>
+              </li>;
+            })}
+          </ol>}
+
+          {modal !== "new" || submissionStep === 2 ? <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Project name"><input autoFocus className={inputCls} value={form.name} onChange={set("name")} placeholder="e.g. Customer portal redesign" /></Field>
+              <Field label="Priority">
+                <select className={inputCls} value={form.priority} onChange={set("priority")}>
+                  <option value="low">Low</option><option value="medium">Normal</option><option value="high">High</option><option value="urgent">Urgent</option>
+                </select>
+              </Field>
+            </div>
+            <Field label="Project description"><textarea rows={4} className={inputCls} value={form.description} onChange={set("description")} placeholder="Describe the work, requirements, and expected outcome." /></Field>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Start date"><input type="date" className={inputCls} value={form.start_date} onChange={set("start_date")} /></Field>
+              <Field label="Target due date"><input type="date" className={inputCls} value={form.due_date} onChange={set("due_date")} /></Field>
+            </div>
+          </> : null}
+
+          {modal === "new" && submissionStep === 1 && <section className="space-y-4" aria-label="Attach project files">
+            <div><h3 className="font-semibold text-white">Add project documents</h3><p className="mt-1 text-sm text-slate-400">Attach plans, drawings, schedules, or reference files. Files are optional and can also be added later from My Projects.</p></div>
+            <label onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files || []); }} className="flex min-h-44 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-600 bg-[#0D172A] px-5 py-7 text-center transition hover:border-blue-400/70 hover:bg-blue-500/[0.04]">
+              <span className="grid h-12 w-12 place-items-center rounded-2xl bg-blue-500/10 text-blue-300"><Upload size={22} /></span>
+              <span className="mt-3 text-sm font-semibold text-slate-100">Choose files or drop them here</span>
+              <span className="mt-1 text-xs text-slate-500">PDF, CAD, Office documents, and images · up to 25 MB per file</span>
+              <input className="sr-only" type="file" multiple accept=".pdf,.dwg,.dxf,.cad,.xlsx,.xls,.csv,.doc,.docx,.png,.jpg,.jpeg" onChange={(event) => { addFiles(event.target.files || []); event.target.value = ""; }} aria-label="Choose project files" />
+            </label>
+            {selectedFiles.length > 0 ? <ul className="divide-y divide-slate-700/60 rounded-xl border border-slate-700/70 bg-[#0D172A]">
+              {selectedFiles.map((file, index) => <li key={`${file.name}-${file.size}-${index}`} className="flex min-w-0 items-center gap-3 px-3 py-2.5"><FileText size={16} className="shrink-0 text-sky-300" /><span className="min-w-0 flex-1"><span className="block truncate text-sm text-slate-200">{file.name}</span><span className="text-[11px] text-slate-500">{file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / 1024 / 1024).toFixed(1)} MB`}</span></span><button type="button" onClick={() => setSelectedFiles((files) => files.filter((_, fileIndex) => fileIndex !== index))} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white" aria-label={`Remove ${file.name}`}><X size={15} /></button></li>)}
+            </ul> : <div className="flex items-center gap-2 text-xs text-slate-500"><Paperclip size={14} /> No files selected yet.</div>}
+          </section>}
+
+          {modal === "new" && submissionStep === 3 && <section className="space-y-4" aria-label="Review project submission">
+            <div className="rounded-2xl border border-slate-700 bg-[#0D172A] p-4 sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-700/70 pb-4"><div><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Project name</p><h3 className="mt-1 text-lg font-bold text-white">{form.name}</h3></div><Badge status="submitted" label="Pending review" /></div>
+              <dl className="mt-4 grid gap-4 sm:grid-cols-3"><ReviewValue label="Priority" value={form.priority} /><ReviewValue label="Start date" value={form.start_date ? fmtDate(form.start_date) : "Not specified"} /><ReviewValue label="Target due date" value={form.due_date ? fmtDate(form.due_date) : "Not specified"} /></dl>
+              <div className="mt-4"><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Project description</p><p className="mt-1 whitespace-pre-wrap text-sm text-slate-300">{form.description || "No description provided."}</p></div>
+            </div>
+            <div className="rounded-xl border border-slate-700/70 bg-[#0D172A]/70 p-4"><div className="flex items-center gap-2 text-sm font-semibold text-slate-200"><Paperclip size={15} className="text-sky-300" /> Attachments <span className="text-xs font-normal text-slate-500">({selectedFiles.length})</span></div>{selectedFiles.length ? <ul className="mt-2 space-y-1.5">{selectedFiles.map((file, index) => <li key={`${file.name}-${file.size}-${index}`} className="truncate text-xs text-slate-300">{file.name}</li>)}</ul> : <p className="mt-2 text-xs text-slate-500">No attachments. You can add files later from My Projects.</p>}</div>
+            <p className="text-xs text-slate-500">Submitting sends this request to the QUADE team for review.</p>
+          </section>}
         </Modal>
       )}
     </Page>
@@ -265,4 +356,8 @@ function Tile({ icon: Icon, label, value, tone, loading }) {
       <div><p className="text-sm text-slate-400">{label}</p><p className="mt-0.5 text-3xl font-bold text-white">{loading ? "…" : value}</p></div>
     </div>
   );
+}
+
+function ReviewValue({ label, value }) {
+  return <div className="min-w-0"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className="mt-1 truncate text-sm font-semibold capitalize text-slate-200">{value}</dd></div>;
 }
